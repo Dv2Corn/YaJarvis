@@ -10,6 +10,7 @@
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,9 +26,10 @@
 #define MAX_PKT_BYTES        (128 * 1024)
 
 static atomic_int g_stop = 0;
+static volatile sig_atomic_t g_timeout = 0;
 
 static void on_sig(int sig) {
-    (void)sig;
+    if (sig == SIGALRM) g_timeout = 1;
     atomic_store(&g_stop, 1);
 }
 
@@ -52,7 +54,7 @@ static int pb_skip_field(const uint8_t *buf, size_t len, size_t *pos, int wt) {
         case 0: return pb_read_varint(buf, len, pos, &v);
         case 1: if (*pos + 8 > len) return -1; *pos += 8; return 0;
         case 2:
-            if (pb_read_varint(buf, len, pos, &v) != 0 || *pos + v > len) return -1;
+            if (pb_read_varint(buf, len, pos, &v) != 0 || v > len - *pos) return -1;
             *pos += (size_t)v;
             return 0;
         case 5: if (*pos + 4 > len) return -1; *pos += 4; return 0;
@@ -78,13 +80,13 @@ static void parse_audio_input(const uint8_t *buf, size_t len,
         int fn = (int)(tag >> 3), wt = (int)(tag & 7);
         if (fn == 1 && wt == 2) {
             uint64_t blen = 0;
-            if (pb_read_varint(buf, len, &pos, &blen) != 0 || pos + blen > len) return;
+            if (pb_read_varint(buf, len, &pos, &blen) != 0 || blen > len - pos) return;
             *pcm_ptr = buf + pos;
             *pcm_len = (size_t)blen;
             pos += (size_t)blen;
         } else if (fn == 3 && wt == 2) {
             uint64_t clen = 0;
-            if (pb_read_varint(buf, len, &pos, &clen) != 0 || pos + clen > len) return;
+            if (pb_read_varint(buf, len, &pos, &clen) != 0 || clen > len - pos) return;
             if (is_vqe_name(buf + pos, (size_t)clen)) *is_vqe = 1;
             pos += (size_t)clen;
         } else {
@@ -105,38 +107,42 @@ static void parse_io_audio_channels_vqe(const uint8_t *buf, size_t len,
         int fn = (int)(tag >> 3), wt = (int)(tag & 7);
         if (fn == 1 && wt == 2) {
             uint64_t clen = 0;
-            if (pb_read_varint(buf, len, &pos, &clen) != 0 || pos + clen > len) return;
+            if (pb_read_varint(buf, len, &pos, &clen) != 0 || clen > len - pos) return;
             const uint8_t *cb = buf + pos;
             size_t cp = 0, cend = (size_t)clen;
-            uint64_t ch_type = 0;
+            uint64_t ch_type = 0, rate = 0;
             const uint8_t *ch_name = NULL;
             size_t ch_nlen = 0;
             const uint8_t *ch_data = NULL;
             size_t ch_dlen = 0;
             while (cp < cend) {
                 uint64_t ctag = 0;
-                if (pb_read_varint(cb, cend, &cp, &ctag) != 0) break;
+                if (pb_read_varint(cb, cend, &cp, &ctag) != 0) return;
                 int cfn = (int)(ctag >> 3), cwt = (int)(ctag & 7);
                 if (cfn == 1 && cwt == 0) {
-                    if (pb_read_varint(cb, cend, &cp, &ch_type) != 0) break;
+                    if (pb_read_varint(cb, cend, &cp, &ch_type) != 0) return;
                 } else if (cfn == 2 && cwt == 2) {
                     uint64_t l = 0;
-                    if (pb_read_varint(cb, cend, &cp, &l) != 0 || cp + l > cend) break;
+                    if (pb_read_varint(cb, cend, &cp, &l) != 0 || l > cend - cp) return;
                     ch_name = cb + cp;
                     ch_nlen = (size_t)l;
                     cp += (size_t)l;
                 } else if (cfn == 3 && cwt == 2) {
                     uint64_t l = 0;
-                    if (pb_read_varint(cb, cend, &cp, &l) != 0 || cp + l > cend) break;
+                    if (pb_read_varint(cb, cend, &cp, &l) != 0 || l > cend - cp) return;
                     ch_data = cb + cp;
                     ch_dlen = (size_t)l;
                     cp += (size_t)l;
+                } else if (cfn == 7 && cwt == 0) {
+                    if (pb_read_varint(cb, cend, &cp, &rate) != 0) return;
                 } else {
-                    if (pb_skip_field(cb, cend, &cp, cwt) != 0) break;
+                    if (pb_skip_field(cb, cend, &cp, cwt) != 0) return;
                 }
             }
-            if ((ch_type == 6 || ch_type == 1 || is_vqe_name(ch_name, ch_nlen)) &&
-                ch_data && ch_dlen >= 2) {
+            /* A channel name takes priority over numeric types from other firmware.
+             * Older stations may omit both the name and the sample rate. */
+            int matches = ch_nlen ? is_vqe_name(ch_name, ch_nlen) : (ch_type == 6 || ch_type == 1);
+            if (matches && (!rate || rate == 16000) && ch_data && ch_dlen >= 2 && !(ch_dlen & 1)) {
                 *pcm_ptr = ch_data;
                 *pcm_len = ch_dlen;
                 *is_vqe = 1;
@@ -247,6 +253,7 @@ int main(int argc, char **argv) {
     const char *sock_path = DEFAULT_MIC_SOCK;
     int port = DEFAULT_YIO_PORT;
     int fallback_port = DEFAULT_AUDIOD_PORT;
+    unsigned int startup_timeout = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) {
@@ -255,15 +262,23 @@ int main(int argc, char **argv) {
             port = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--fallback-port") == 0 && i + 1 < argc) {
             fallback_port = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--first-frame-timeout") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            long seconds = strtol(argv[++i], &end, 10);
+            if (*end || seconds < 1 || seconds > 300) return 2;
+            startup_timeout = (unsigned int)seconds;
         } else {
-            fprintf(stderr, "Usage: %s [--sock PATH] [--port PORT] [--fallback-port PORT]\n", argv[0]);
-            return 2;
+            int help = !strcmp(argv[i], "--help") || !strcmp(argv[i], "-h");
+            fprintf(help ? stdout : stderr, "Usage: %s [--sock PATH] [--port PORT] [--fallback-port PORT] [--first-frame-timeout SEC]\n", argv[0]);
+            return help ? 0 : 2;
         }
     }
 
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGTERM, on_sig);
-    signal(SIGINT, on_sig);
+    struct sigaction action = { .sa_handler = on_sig };
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGTERM, &action, NULL);
+    sigaction(SIGINT, &action, NULL);
 
     int ufd = socket(AF_UNIX, SOCK_DGRAM, 0);
     if (ufd < 0) {
@@ -291,6 +306,10 @@ int main(int argc, char **argv) {
     fprintf(stderr, "vqe-bridge: started (sock=%s port=%d fallback=%d)\n", sock_path, port, fallback_port);
     fflush(stderr);
 
+    if (startup_timeout) {
+        sigaction(SIGALRM, &action, NULL);
+        alarm(startup_timeout);
+    }
     int first_logged = 0;
     while (!atomic_load(&g_stop)) {
         int use_yio = 1;
@@ -343,7 +362,7 @@ int main(int argc, char **argv) {
                 int fn = (int)(tag >> 3), wt = (int)(tag & 7);
                 if ((fn == 108 || fn == 158) && wt == 2) {
                     uint64_t slen = 0;
-                    if (pb_read_varint(pkt, plen, &pos, &slen) != 0 || pos + slen > plen) break;
+                    if (pb_read_varint(pkt, plen, &pos, &slen) != 0 || slen > plen - pos) break;
                     const uint8_t *pcm = NULL;
                     size_t nbytes = 0;
                     int is_vqe = 0;
@@ -355,6 +374,10 @@ int main(int argc, char **argv) {
                     pos += (size_t)slen;
                     if (is_vqe && pcm && nbytes >= 2) {
                         dgram_send_pcm(ufd, &dst, dst_len, pcm, nbytes, carry, &carry_len, &first_logged);
+                        if (first_logged && startup_timeout) {
+                            alarm(0);
+                            startup_timeout = 0;
+                        }
                     }
                 } else {
                     if (pb_skip_field(pkt, plen, &pos, wt) != 0) break;
@@ -367,5 +390,9 @@ int main(int argc, char **argv) {
 
     free(pkt);
     close(ufd);
+    if (g_timeout) {
+        fprintf(stderr, "vqe-bridge: no VQE frame delivered within %u seconds\n", startup_timeout);
+        return 3;
+    }
     return 0;
 }

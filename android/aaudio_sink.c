@@ -15,28 +15,22 @@
 #include <string.h>
 #include <unistd.h>
 
-typedef int32_t aaudio_result_t;
-typedef struct AAudioStreamBuilder AAudioStreamBuilder;
-typedef struct AAudioStream AAudioStream;
-
-#define AAUDIO_OK 0
-#define AAUDIO_DIRECTION_OUTPUT 0
-#define AAUDIO_SHARING_MODE_SHARED 0
-#define AAUDIO_FORMAT_PCM_I16 1
+#include <aaudio/AAudio.h>
 
 static volatile sig_atomic_t g_stop = 0;
 static void on_sig(int s) { (void)s; g_stop = 1; }
 
 static aaudio_result_t (*p_create)(AAudioStreamBuilder **);
-static void (*p_bdel)(AAudioStreamBuilder *);
+static aaudio_result_t (*p_bdel)(AAudioStreamBuilder *);
 static void (*p_setdir)(AAudioStreamBuilder *, int32_t);
-static void (*p_setshare)(AAudioStreamBuilder *, int32_t);
 static void (*p_setfmt)(AAudioStreamBuilder *, int32_t);
 static void (*p_setch)(AAudioStreamBuilder *, int32_t);
 static void (*p_setrate)(AAudioStreamBuilder *, int32_t);
 static aaudio_result_t (*p_open)(AAudioStreamBuilder *, AAudioStream **);
 static aaudio_result_t (*p_start)(AAudioStream *);
 static aaudio_result_t (*p_write)(AAudioStream *, const void *, int32_t, int64_t);
+static aaudio_result_t (*p_stop)(AAudioStream *);
+static aaudio_result_t (*p_wait)(AAudioStream *, aaudio_stream_state_t, aaudio_stream_state_t *, int64_t);
 static aaudio_result_t (*p_close)(AAudioStream *);
 static const char *(*p_text)(aaudio_result_t);
 
@@ -49,16 +43,18 @@ static int load_aaudio(void **out_lib) {
     *(void **)&p_create = dlsym(h, "AAudio_createStreamBuilder");
     *(void **)&p_bdel = dlsym(h, "AAudioStreamBuilder_delete");
     *(void **)&p_setdir = dlsym(h, "AAudioStreamBuilder_setDirection");
-    *(void **)&p_setshare = dlsym(h, "AAudioStreamBuilder_setSharingMode");
     *(void **)&p_setfmt = dlsym(h, "AAudioStreamBuilder_setFormat");
     *(void **)&p_setch = dlsym(h, "AAudioStreamBuilder_setChannelCount");
     *(void **)&p_setrate = dlsym(h, "AAudioStreamBuilder_setSampleRate");
     *(void **)&p_open = dlsym(h, "AAudioStreamBuilder_openStream");
     *(void **)&p_start = dlsym(h, "AAudioStream_requestStart");
     *(void **)&p_write = dlsym(h, "AAudioStream_write");
+    *(void **)&p_stop = dlsym(h, "AAudioStream_requestStop");
+    *(void **)&p_wait = dlsym(h, "AAudioStream_waitForStateChange");
     *(void **)&p_close = dlsym(h, "AAudioStream_close");
     *(void **)&p_text = dlsym(h, "AAudio_convertResultToText");
-    if (!p_create || !p_open || !p_start || !p_write) {
+    if (!p_create || !p_bdel || !p_setfmt || !p_setch || !p_setrate ||
+        !p_open || !p_start || !p_write || !p_stop || !p_wait || !p_close) {
         fprintf(stderr, "aaudio-sink: missing required AAudio symbols\n");
         dlclose(h);
         return -1;
@@ -75,14 +71,14 @@ static AAudioStream *open_stream(int rate, int channels) {
         return NULL;
     }
     if (p_setdir) p_setdir(b, AAUDIO_DIRECTION_OUTPUT);
-    if (p_setshare) p_setshare(b, AAUDIO_SHARING_MODE_SHARED);
-    if (p_setfmt) p_setfmt(b, AAUDIO_FORMAT_PCM_I16);
-    if (p_setch) p_setch(b, channels);
-    if (p_setrate) p_setrate(b, rate);
+    /* Leave AAudio in its default shared mode alongside Alice. */
+    p_setfmt(b, AAUDIO_FORMAT_PCM_I16);
+    p_setch(b, channels);
+    p_setrate(b, rate);
 
     AAudioStream *stream = NULL;
     r = p_open(b, &stream);
-    if (p_bdel) p_bdel(b);
+    p_bdel(b);
     if (r != AAUDIO_OK || !stream) {
         fprintf(stderr, "aaudio-sink: openStream rc=%d %s\n", r, p_text ? p_text(r) : "");
         return NULL;
@@ -90,7 +86,7 @@ static AAudioStream *open_stream(int rate, int channels) {
     r = p_start(stream);
     if (r != AAUDIO_OK) {
         fprintf(stderr, "aaudio-sink: requestStart rc=%d %s\n", r, p_text ? p_text(r) : "");
-        if (p_close) p_close(stream);
+        p_close(stream);
         return NULL;
     }
     return stream;
@@ -132,8 +128,11 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    signal(SIGINT, on_sig);
-    signal(SIGTERM, on_sig);
+    /* A blocked pipe read must return promptly when the user interrupts speech. */
+    struct sigaction action = { .sa_handler = on_sig };
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
     signal(SIGPIPE, SIG_IGN);
 
     void *lib = NULL;
@@ -187,7 +186,19 @@ int main(int argc, char **argv) {
         if (n == 0) break;
     }
 
-    if (stream && p_close) p_close(stream);
+    if (stream && !g_stop && rc == 0) {
+        /* requestStop drains queued frames asynchronously. Never wait on cancellation. */
+        aaudio_stream_state_t state = AAUDIO_STREAM_STATE_STOPPING;
+        aaudio_result_t r = p_stop(stream);
+        if (r == AAUDIO_OK && !g_stop) {
+            r = p_wait(stream, AAUDIO_STREAM_STATE_STOPPING, &state, 500000000LL);
+        }
+        if (!g_stop && (r != AAUDIO_OK || state != AAUDIO_STREAM_STATE_STOPPED)) {
+            fprintf(stderr, "aaudio-sink: drain failed rc=%d state=%d\n", r, state);
+            rc = 1;
+        }
+    }
+    if (stream) p_close(stream);
     free(buf);
     dlclose(lib);
     return rc;
