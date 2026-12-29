@@ -18,7 +18,7 @@ pub fn station_model() -> &'static Model {
                 let rest = &rest[rest.find('"')? + 1..];
                 Some(rest[..rest.find('"')?].to_string())
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| read("/etc/buildname"));
         detect(
             &read("/proc/device-tree/compatible"),
             &read("/proc/device-tree/amlogic-dt-id"),

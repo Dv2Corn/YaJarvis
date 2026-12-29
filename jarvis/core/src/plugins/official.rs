@@ -39,6 +39,7 @@ impl Official {
         tokio::fs::create_dir_all(&data)
             .await
             .map_err(|error| error.to_string())?;
+        let exe = super::process::prepare_plugin_exe(&exe, &data)?;
         let (mut child, mut group) = Group::spawn(
             Command::new(exe)
                 .current_dir(data)

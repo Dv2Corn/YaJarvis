@@ -71,6 +71,92 @@ struct ChildProcess {
     output: ChildStdout,
 }
 
+/// Static musl plugin binaries embed `/etc/resolv.conf`, which does not exist
+/// on Android; replace a unique occurrence with relative `resolv.conf` in CWD.
+fn patch_musl_resolv(raw: &mut [u8]) -> bool {
+    const OLD: &[u8] = b"/etc/resolv.conf\0";
+    if !raw.starts_with(b"\x7fELF") {
+        return false;
+    }
+    let Some(pos) = raw.windows(OLD.len()).position(|w| w == OLD) else {
+        return false;
+    };
+    if raw[pos + OLD.len()..].windows(OLD.len()).any(|w| w == OLD) {
+        return false;
+    }
+    raw[pos..pos + OLD.len()].fill(0);
+    raw[pos..pos + 11].copy_from_slice(b"resolv.conf");
+    true
+}
+
+fn parse_android_dns(props: &[&str], route_table: &str) -> Vec<std::net::Ipv4Addr> {
+    let mut out = Vec::with_capacity(3);
+    let mut push = |ip: std::net::Ipv4Addr| {
+        if !ip.is_unspecified() && !ip.is_loopback() && !out.contains(&ip) && out.len() < 3 {
+            out.push(ip);
+        }
+    };
+    for raw in props {
+        for token in raw.split([',', ' ', '\t', '\r', '\n']) {
+            if let Ok(ip) = token.trim().parse::<std::net::Ipv4Addr>() {
+                push(ip);
+            }
+        }
+    }
+    for line in route_table.lines().skip(1) {
+        let mut cols = line.split_whitespace().skip(1);
+        let (Some(dest), Some(gw), Some(flags)) = (cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        if dest == "00000000"
+            && u32::from_str_radix(flags, 16).is_ok_and(|f| f & 3 == 3)
+            && let Ok(le) = u32::from_str_radix(gw, 16)
+        {
+            push(std::net::Ipv4Addr::from(le.swap_bytes()));
+        }
+    }
+    push(std::net::Ipv4Addr::new(1, 1, 1, 1));
+    push(std::net::Ipv4Addr::new(8, 8, 8, 8));
+    out
+}
+
+#[cfg(not(target_os = "android"))]
+pub(super) fn prepare_plugin_exe(exe: &Path, _data: &Path) -> Result<std::path::PathBuf, String> {
+    let _ = (patch_musl_resolv, parse_android_dns);
+    Ok(exe.to_path_buf())
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn prepare_plugin_exe(exe: &Path, data: &Path) -> Result<std::path::PathBuf, String> {
+    let mut raw = std::fs::read(exe).map_err(|e| e.to_string())?;
+    if !patch_musl_resolv(&mut raw) {
+        return Ok(exe.to_path_buf());
+    }
+    let prop = |k: &str| {
+        std::process::Command::new("/system/bin/getprop")
+            .arg(k)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    };
+    let env_dns = std::env::var("JARVIS_DNS").unwrap_or_default();
+    let d1 = prop("net.dns1");
+    let d2 = prop("net.dns2");
+    let route = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let servers = parse_android_dns(&[&env_dns, &d1, &d2], &route);
+    let mut conf = String::new();
+    for ip in servers {
+        conf.push_str(&format!("nameserver {ip}\n"));
+    }
+    crate::settings::write_atomic(&data.join("resolv.conf"), conf.as_bytes(), 0o600)
+        .map_err(|e| e.to_string())?;
+    let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("plugin");
+    let patched = exe.with_file_name(format!(".{name}.android"));
+    crate::settings::write_atomic(&patched, &raw, 0o700).map_err(|e| e.to_string())?;
+    Ok(patched)
+}
+
 impl ChildProcess {
     async fn launch(
         exe: &Path,
@@ -78,8 +164,9 @@ impl ChildProcess {
         info: Value,
         settings: Map<String, Value>,
     ) -> Result<(Self, Value), String> {
+        let exe = prepare_plugin_exe(exe, data)?;
         let (mut child, group) = Group::spawn(
-            Command::new(exe)
+            Command::new(&exe)
                 .current_dir(data)
                 .env_clear()
                 .stdin(Stdio::piped())
@@ -215,8 +302,9 @@ async fn launch_rpc(
     info: Value,
     settings: Map<String, Value>,
 ) -> Result<(Child, Group, Connection, Value, super::ring::Lifetime), String> {
+    let exe = prepare_plugin_exe(exe, data)?;
     let (mut child, group) = Group::spawn(
-        Command::new(exe)
+        Command::new(&exe)
             .current_dir(data)
             .env_clear()
             .stdin(Stdio::piped())
@@ -1036,5 +1124,31 @@ fn main() -> io::Result<()> {
         let mut full = json!({});
         add_turn(&mut full, &turn, None, true);
         assert_eq!(full, json!({"user_turn_id": 7, "recognized": false, "user_text": "напиши маме", "recent": ["привет"]}));
+    }
+
+    #[test]
+    fn patches_unique_musl_resolv_and_builds_android_dns_list() {
+        let mut elf = b"\x7fELF\x02\x01__prefix__/etc/resolv.conf\0__suffix__".to_vec();
+        assert!(patch_musl_resolv(&mut elf));
+        assert!(elf.windows(17).any(|w| w == b"resolv.conf\0\0\0\0\0\0"));
+        assert!(!patch_musl_resolv(&mut elf));
+
+        let mut dup = b"\x7fELF/etc/resolv.conf\0/etc/resolv.conf\0".to_vec();
+        assert!(!patch_musl_resolv(&mut dup));
+
+        let route = "Iface\tDestination\tGateway\tFlags\nwlan0\t00000000\t0101A8C0\t0003\n";
+        assert_eq!(
+            parse_android_dns(&["", ""], route),
+            vec![
+                std::net::Ipv4Addr::new(192, 168, 1, 1),
+                std::net::Ipv4Addr::new(1, 1, 1, 1),
+                std::net::Ipv4Addr::new(8, 8, 8, 8),
+            ]
+        );
+        assert_eq!(
+            parse_android_dns(&["9.9.9.9", "192.168.1.1"], route)[0],
+            std::net::Ipv4Addr::new(9, 9, 9, 9)
+        );
+    }
     }
 }

@@ -356,7 +356,7 @@ fn ssh_client() -> Option<&'static str> {
 
 #[cfg(unix)]
 fn pick_shell() -> &'static str {
-    for path in ["/bin/sh", "/bin/ash"] {
+    for path in ["/bin/sh", "/bin/ash", "/system/bin/sh"] {
         if std::path::Path::new(path).exists() {
             return path;
         }
@@ -438,15 +438,22 @@ fn spawn_pty_session(
     }
     let master = PtyFd::new(master_raw);
 
+    #[cfg(not(target_os = "android"))]
+    use libc::{TIOCGPTN, TIOCSPTLCK};
+    #[cfg(target_os = "android")]
+    const TIOCSPTLCK: libc::c_int = 0x4004_5431;
+    #[cfg(target_os = "android")]
+    const TIOCGPTN: libc::c_int = 0x8004_5430u32 as libc::c_int;
+
     let mut unlock: libc::c_int = 0;
-    if unsafe { libc::ioctl(master_raw, libc::TIOCSPTLCK, &mut unlock) } != 0 {
+    if unsafe { libc::ioctl(master_raw, TIOCSPTLCK, &mut unlock) } != 0 {
         return Err(format!(
             "TIOCSPTLCK: {}",
             std::io::Error::last_os_error()
         ));
     }
     let mut ptn: libc::c_uint = 0;
-    if unsafe { libc::ioctl(master_raw, libc::TIOCGPTN, &mut ptn) } != 0 {
+    if unsafe { libc::ioctl(master_raw, TIOCGPTN, &mut ptn) } != 0 {
         return Err(format!(
             "TIOCGPTN: {}",
             std::io::Error::last_os_error()

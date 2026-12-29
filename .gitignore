@@ -39,3 +39,4 @@ testdata/private/
 jarvis/target/
 android/vqe-bridge-arm64
 android/aaudio-sink-arm64
+android/jarvisd-android-arm64
