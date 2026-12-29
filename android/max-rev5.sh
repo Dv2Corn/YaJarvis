@@ -54,19 +54,20 @@ cleanup() {
 trap 'cleanup' EXIT
 trap 'exit 130' INT TERM HUP
 export TMPDIR="$base"
+mic_sock="@yj-rev5/mic.sock"
 echo 'Local panel 127.0.0.1:8081. Ctrl+C stops this session.'
-./jarvisd -data "$base" -listen 127.0.0.1:8081 -mic "$run/mic.sock" &
+./jarvisd -data "$base" -listen 127.0.0.1:8081 -mic "$mic_sock" &
 core=$!
 if [ "$mode" = --voice ]; then
     echo 'Voice enabled for this session. The selected provider can receive speech after activation.'
     attempts=0
-    until [ -S "$run/mic.sock" ]; do
+    until grep -q '@yj-rev5/mic.sock' /proc/net/unix 2>/dev/null || [ -S "$run/mic.sock" ]; do
         kill -0 "$core" 2>/dev/null || die 'Core failed to start'
         attempts=$((attempts+1))
         [ "$attempts" -le 15 ] || die 'Microphone socket did not appear'
         sleep 1
     done
-    ./vqe-bridge --sock "$run/mic.sock" --fallback-port 0 --first-frame-timeout 15 &
+    ./vqe-bridge --sock "$mic_sock" --fallback-port 0 --first-frame-timeout 15 &
     bridge=$!
 fi
 while kill -0 "$core" 2>/dev/null; do

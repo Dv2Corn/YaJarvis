@@ -289,13 +289,25 @@ int main(int argc, char **argv) {
     struct sockaddr_un dst;
     memset(&dst, 0, sizeof(dst));
     dst.sun_family = AF_UNIX;
-    if (strlen(sock_path) >= sizeof(dst.sun_path)) {
-        fprintf(stderr, "vqe-bridge: sock path too long: %s\n", sock_path);
-        close(ufd);
-        return 1;
+    socklen_t dst_len;
+    if (sock_path[0] == '@') {
+        size_t nlen = strlen(sock_path + 1);
+        if (nlen == 0 || nlen + 1 >= sizeof(dst.sun_path)) {
+            fprintf(stderr, "vqe-bridge: abstract sock name invalid or too long: %s\n", sock_path);
+            close(ufd);
+            return 1;
+        }
+        memcpy(dst.sun_path + 1, sock_path + 1, nlen);
+        dst_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + nlen);
+    } else {
+        if (strlen(sock_path) >= sizeof(dst.sun_path)) {
+            fprintf(stderr, "vqe-bridge: sock path too long: %s\n", sock_path);
+            close(ufd);
+            return 1;
+        }
+        strcpy(dst.sun_path, sock_path);
+        dst_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(dst.sun_path) + 1);
     }
-    strcpy(dst.sun_path, sock_path);
-    socklen_t dst_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(dst.sun_path) + 1);
 
     uint8_t *pkt = (uint8_t *)malloc(MAX_PKT_BYTES);
     if (!pkt) {

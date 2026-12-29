@@ -247,15 +247,8 @@ impl Mic {
 
     #[cfg(unix)]
     fn serve(&self) -> std::io::Result<()> {
-        use std::os::unix::{fs::PermissionsExt, net::UnixDatagram};
-        if let Some(d) = self.path.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let _ = std::fs::remove_file(&self.path);
-        let sock = UnixDatagram::bind(&self.path)?;
+        let sock = bind_unix_dgram(&self.path)?;
         self.opens.fetch_add(1, Ordering::Relaxed);
-        // maind пишет от root, но на других прошивках может быть другой пользователь
-        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o666));
         let mut buf = [0u8; 4096];
         loop {
             let n = sock.recv(&mut buf)?;
@@ -342,7 +335,9 @@ impl MultiMic {
                     if wanted() && let Err(e) = multi().serve(&path, &wanted) {
                         log::info!("микрофон (три канала): {e} — повтор через 3 с");
                     }
-                    let _ = std::fs::remove_file(&path);
+                    if !path.as_os_str().as_encoded_bytes().starts_with(b"@") {
+                        let _ = std::fs::remove_file(&path);
+                    }
                     thread::sleep(Duration::from_secs(3));
                 }
             })
@@ -351,13 +346,7 @@ impl MultiMic {
 
     #[cfg(unix)]
     fn serve(&self, path: &Path, wanted: &dyn Fn() -> bool) -> std::io::Result<()> {
-        use std::os::unix::{fs::PermissionsExt, net::UnixDatagram};
-        if let Some(d) = path.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let _ = std::fs::remove_file(path);
-        let sock = UnixDatagram::bind(path)?;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
+        let sock = bind_unix_dgram(path)?;
         sock.set_read_timeout(Some(Duration::from_secs(2)))?;
         let mut buf = [0u8; 6 * 1024];
         let mut frames = Vec::with_capacity(1024);
@@ -1724,6 +1713,28 @@ impl RawMicBuf {
     }
 }
 
+#[cfg(unix)]
+fn bind_unix_dgram(path: &Path) -> std::io::Result<std::os::unix::net::UnixDatagram> {
+    use std::os::unix::{fs::PermissionsExt, net::UnixDatagram};
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(abs) = path.to_str().and_then(|s| s.strip_prefix('@')) {
+        #[cfg(target_os = "linux")]
+        use std::os::linux::net::SocketAddrExt;
+        #[cfg(target_os = "android")]
+        use std::os::android::net::SocketAddrExt;
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(abs.as_bytes())?;
+        return UnixDatagram::bind_addr(&addr);
+    }
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::remove_file(path);
+    let sock = UnixDatagram::bind(path)?;
+    // maind пишет от root, но на других прошивках может быть другой пользователь
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
+    Ok(sock)
+}
+
 pub fn spawn_raw_mic(path: PathBuf) -> Arc<RawMicBuf> {
     let ring = RawMicBuf::new(16000 * 3);
     #[cfg(unix)]
@@ -1732,17 +1743,11 @@ pub fn spawn_raw_mic(path: PathBuf) -> Arc<RawMicBuf> {
         thread::Builder::new()
             .name("raw-mic".into())
             .spawn(move || {
-                use std::os::unix::{fs::PermissionsExt, net::UnixDatagram};
                 loop {
-                    if let Some(d) = path.parent() {
-                        let _ = std::fs::create_dir_all(d);
-                    }
-                    let _ = std::fs::remove_file(&path);
-                    let Ok(sock) = UnixDatagram::bind(&path) else {
+                    let Ok(sock) = bind_unix_dgram(&path) else {
                         thread::sleep(Duration::from_secs(3));
                         continue;
                     };
-                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
                     let mut buf = [0u8; 4096];
                     loop {
                         match sock.recv(&mut buf) {
