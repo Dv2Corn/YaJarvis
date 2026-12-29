@@ -61,6 +61,10 @@ export JARVIS_CMAKE_AR="$NDK_AR"
 export JARVIS_CMAKE_CPU=aarch64
 export ANDROID_PLATFORM=android-28
 export ANDROID_ABI=arm64-v8a
+if [ -z "${JARVIS_VERSION:-}" ]; then
+    JARVIS_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/jarvis/Cargo.toml" | head -n 1)
+    export JARVIS_VERSION
+fi
 
 (cd "$ROOT/jarvis" && cargo build --locked --release --target aarch64-linux-android -p jarvis)
 

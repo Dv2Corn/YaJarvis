@@ -31,10 +31,24 @@ class Preview(unittest.TestCase):
         self.stub("vqe-bridge", """if [ "$1" = --help ]; then exit 0; fi
 echo "$$ $*" > bridge.started
 exec sleep 20""")
-        self.stub("jarvisd", """if [ "$1" = --version ]; then echo 0.11.7; exit 0; fi
+        self.stub("jarvisd", """if [ "$1" = --version ]; then echo 0.11.9; exit 0; fi
 test "$JARVIS_NO_AUTOUPDATE:$JARVIS_NO_COUNTER" = 1:1
 echo "$$ $*" > core.started
-exec "$PYTHON" -I -c 'import socket, time; s = [socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) for _ in range(3)]; [a.bind(".max-run/" + n + ".sock") for a, n in zip(s, ["multi", "raw_mic", "mic"])]; time.sleep(20)'""")
+mic=""
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = -mic ] && [ "$#" -gt 1 ]; then mic="$2"; shift 2; else shift; fi
+done
+exec "$PYTHON" -I - "$mic" <<'PY'
+import socket, sys, time
+mic = sys.argv[1]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+if mic.startswith("@"):
+    s.bind("\\0" + mic[1:])
+else:
+    s.bind(mic)
+open("mic.ready", "w").close()
+time.sleep(20)
+PY""")
 
     def stub(self, name, script):
         p = self.root / name
@@ -48,6 +62,7 @@ exec "$PYTHON" -I -c 'import socket, time; s = [socket.socket(socket.AF_UNIX, so
     def test_check_is_default_and_never_opens_audio(self):
         self.assertEqual(self.invoke().returncode, 0)
         self.assertFalse((self.root / ".max-run").exists())
+        self.assertFalse((self.root / "settings.json").exists())
         self.assertFalse(list(self.root.glob("*.started")))
 
     def test_refuse_wrong_target_before_launch(self):
@@ -69,14 +84,20 @@ exec "$PYTHON" -I -c 'import socket, time; s = [socket.socket(socket.AF_UNIX, so
         self.assertNotEqual(self.invoke("--voice").returncode, 0)
         self.assertFalse(list(self.root.glob("*.started")))
 
-    def launch(self, mode):
-        proc = subprocess.Popen(["sh", "max-rev5.sh", mode], env=self.env, cwd=self.root,
+    def launch(self, mode, **extra_env):
+        sock_name = f"@yj-test-{os.getpid()}/mic.sock" if Path("/proc/net/unix").is_file() else ""
+        env = dict(self.env, **extra_env)
+        if sock_name:
+            env["JARVIS_MIC_SOCK"] = sock_name
+        (self.root / "mic.ready").unlink(missing_ok=True)
+        (self.root / "bridge.started").unlink(missing_ok=True)
+        proc = subprocess.Popen(["sh", "max-rev5.sh", mode], env=env, cwd=self.root,
                                 stdout=subprocess.DEVNULL, start_new_session=True)
         try:
             for _ in range(80):
                 if proc.poll() is not None:
                     self.fail("launcher stopped unexpectedly")
-                if (self.root / ".max-run/mic.sock").is_socket() and (
+                if (self.root / "mic.ready").exists() and (
                     mode == "--panel" or (self.root / "bridge.started").exists()
                 ):
                     break
@@ -84,6 +105,7 @@ exec "$PYTHON" -I -c 'import socket, time; s = [socket.socket(socket.AF_UNIX, so
             else:
                 self.fail("launcher timed out")
             self.assertIn("-listen 127.0.0.1:8081", (self.root / "core.started").read_text())
+            self.assertTrue((self.root / "settings.json").is_file())
             self.assertEqual((self.root / "bridge.started").exists(), mode == "--voice")
             proc.terminate()
             self.assertEqual(proc.wait(timeout=4), 130)
@@ -97,11 +119,19 @@ exec "$PYTHON" -I -c 'import socket, time; s = [socket.socket(socket.AF_UNIX, so
                 proc.wait()
 
     def test_panel_only(self):
+        (self.root / "settings.json").write_text('{"custom":true}\n')
         self.launch("--panel")
+        self.assertEqual((self.root / "settings.json").read_text(), '{"custom":true}\n')
 
     def test_voice_and_stop(self):
         self.launch("--panel")
         self.launch("--voice")
+
+    def test_optional_bio_daemon_lifecycle(self):
+        self.stub("jarvis-bio", 'test "$1" = --daemon\necho "$$ $*" > bio.started\nexec sleep 20')
+        (self.root / "speaker_bio.onnx").write_bytes(b"onnx")
+        self.launch("--voice")
+        self.assertTrue((self.root / "bio.started").is_file())
 
 
 if __name__ == "__main__":

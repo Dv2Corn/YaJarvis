@@ -156,17 +156,17 @@ pub fn parse_iohub_frame(frame: &[u8]) -> Option<(String, Track)> {
     None
 }
 
-/// Разбор кадра `stereo_pair` (252.1.11): `(громкость 0..10, muted)`.
+/// Разбор кадра `stereo_pair` (198.1.11 при подключении или 252.1.11 при смене): `(громкость 0..10, muted)`.
 pub fn parse_stereo_volume_frame(frame: &[u8]) -> Option<(f64, bool)> {
     let mut i = 0;
     while i < frame.len() {
-        let (f, wt, b252, _) = next_field(frame, &mut i)?;
-        if f != 252 || wt != 2 {
+        let (f, wt, b_top, _) = next_field(frame, &mut i)?;
+        if !matches!(f, 198 | 252) || wt != 2 {
             continue;
         }
         let mut j = 0;
-        while j < b252.len() {
-            let (f2, wt2, b1, _) = next_field(b252, &mut j)?;
+        while j < b_top.len() {
+            let (f2, wt2, b1, _) = next_field(b_top, &mut j)?;
             if f2 != 1 || wt2 != 2 {
                 continue;
             }
@@ -176,11 +176,12 @@ pub fn parse_stereo_volume_frame(frame: &[u8]) -> Option<(f64, bool)> {
                 if f3 == 1 || f3 != 11 || wt3 != 2 {
                     continue; // поле 1 (serial/device_id) пропускаем
                 }
-                let (mut m, mut muted, mut vol_pct) = (0, false, None);
+                let (mut m, mut muted, mut vol_lvl, mut vol_pct) = (0, false, None, None);
                 while m < b11.len() {
                     let (sf, swt, _, sval) = next_field(b11, &mut m)?;
                     if swt == 0 {
                         match sf {
+                            2 if sval <= 10 => vol_lvl = Some(sval),
                             3 => muted = sval != 0,
                             6 if sval <= 100 => vol_pct = Some(sval),
                             _ => {}
@@ -189,6 +190,9 @@ pub fn parse_stereo_volume_frame(frame: &[u8]) -> Option<(f64, bool)> {
                 }
                 if let Some(pct) = vol_pct {
                     return Some((pct as f64 / 10.0, muted));
+                }
+                if let Some(lvl) = vol_lvl {
+                    return Some((lvl as f64, muted));
                 }
             }
         }
@@ -237,7 +241,9 @@ fn watch_port(name: &'static str, port: u16, on_frame: impl Fn(&[u8]) + Send + '
 pub fn spawn(music: Arc<Music>) {
     #[cfg(unix)]
     {
-        let cfg = std::fs::read_to_string("/system/vendor/quasar/quasar.cfg").unwrap_or_default();
+        let cfg = std::fs::read_to_string("/system/vendor/quasar/quasar.cfg")
+            .or_else(|_| std::fs::read_to_string("/vendor/quasar/quasar.cfg"))
+            .unwrap_or_default();
         let (iohub_port, stereo_port) = ports_from_cfg(&cfg);
         watch_port("quasar-iohub", iohub_port, move |frame| {
             if let Some((id, track)) = parse_iohub_frame(frame) {
@@ -341,5 +347,24 @@ mod tests {
         pb_bytes(252, &f252, &mut frame);
 
         assert_eq!(parse_stereo_volume_frame(&frame), Some((8.0, false)));
+
+        // Android 9 Station Max (20230713) omits field 6 (percent) and sends 0..10 level in field 2.
+        let mut max_f11 = vec![];
+        pb_int(1, 32, &mut max_f11);
+        pb_int(2, 3, &mut max_f11);
+        pb_int(3, 0, &mut max_f11);
+        let mut max_f1 = vec![];
+        pb_bytes(1, b"ANON_SERIAL", &mut max_f1);
+        pb_bytes(11, &max_f11, &mut max_f1);
+        let mut max_f252 = vec![];
+        pb_bytes(1, &max_f1, &mut max_f252);
+        let mut max_frame = vec![];
+        pb_bytes(252, &max_f252, &mut max_frame);
+        assert_eq!(parse_stereo_volume_frame(&max_frame), Some((3.0, false)));
+
+        // Initial snapshot on connect wraps 1.11 inside field 198 instead of 252.
+        let mut init_frame = vec![];
+        pb_bytes(198, &max_f252, &mut init_frame);
+        assert_eq!(parse_stereo_volume_frame(&init_frame), Some((3.0, false)));
     }
 }

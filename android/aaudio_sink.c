@@ -23,6 +23,7 @@ static void on_sig(int s) { (void)s; g_stop = 1; }
 static aaudio_result_t (*p_create)(AAudioStreamBuilder **);
 static aaudio_result_t (*p_bdel)(AAudioStreamBuilder *);
 static void (*p_setdir)(AAudioStreamBuilder *, int32_t);
+static void (*p_setdev)(AAudioStreamBuilder *, int32_t);
 static void (*p_setfmt)(AAudioStreamBuilder *, int32_t);
 static void (*p_setch)(AAudioStreamBuilder *, int32_t);
 static void (*p_setrate)(AAudioStreamBuilder *, int32_t);
@@ -43,6 +44,7 @@ static int load_aaudio(void **out_lib) {
     *(void **)&p_create = dlsym(h, "AAudio_createStreamBuilder");
     *(void **)&p_bdel = dlsym(h, "AAudioStreamBuilder_delete");
     *(void **)&p_setdir = dlsym(h, "AAudioStreamBuilder_setDirection");
+    *(void **)&p_setdev = dlsym(h, "AAudioStreamBuilder_setDeviceId");
     *(void **)&p_setfmt = dlsym(h, "AAudioStreamBuilder_setFormat");
     *(void **)&p_setch = dlsym(h, "AAudioStreamBuilder_setChannelCount");
     *(void **)&p_setrate = dlsym(h, "AAudioStreamBuilder_setSampleRate");
@@ -63,7 +65,7 @@ static int load_aaudio(void **out_lib) {
     return 0;
 }
 
-static AAudioStream *open_stream(int rate, int channels) {
+static AAudioStream *open_stream(int rate, int channels, int device_id) {
     AAudioStreamBuilder *b = NULL;
     aaudio_result_t r = p_create(&b);
     if (r != AAUDIO_OK || !b) {
@@ -71,6 +73,7 @@ static AAudioStream *open_stream(int rate, int channels) {
         return NULL;
     }
     if (p_setdir) p_setdir(b, AAUDIO_DIRECTION_OUTPUT);
+    if (device_id > 0 && p_setdev) p_setdev(b, device_id);
     /* Leave AAudio in its default shared mode alongside Alice. */
     p_setfmt(b, AAUDIO_FORMAT_PCM_I16);
     p_setch(b, channels);
@@ -113,17 +116,21 @@ int main(int argc, char **argv) {
     int rate = 48000;
     int channels = 1;
     int chunk_frames = 1024;
+    int device_id = 0;
+    const char *env_dev = getenv("AAUDIO_DEVICE_ID");
+    if (env_dev && *env_dev) device_id = atoi(env_dev);
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--rate") == 0 && i + 1 < argc) rate = atoi(argv[++i]);
         else if (strcmp(argv[i], "--channels") == 0 && i + 1 < argc) channels = atoi(argv[++i]);
         else if (strcmp(argv[i], "--chunk") == 0 && i + 1 < argc) chunk_frames = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) device_id = atoi(argv[++i]);
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: %s [--rate HZ] [--channels N] [--chunk FRAMES]\n", argv[0]);
+            printf("Usage: %s [--rate HZ] [--channels N] [--chunk FRAMES] [--device ID]\n", argv[0]);
             return 0;
         }
     }
-    if (rate < 8000 || rate > 192000 || channels < 1 || channels > 8 || chunk_frames < 64) {
+    if (rate < 8000 || rate > 192000 || channels < 1 || channels > 8 || chunk_frames < 64 || device_id < 0) {
         fprintf(stderr, "aaudio-sink: invalid args (rate=%d ch=%d chunk=%d)\n", rate, channels, chunk_frames);
         return 2;
     }
@@ -156,7 +163,7 @@ int main(int argc, char **argv) {
         if (frames == 0) break;
 
         if (!stream) {
-            stream = open_stream(rate, channels);
+            stream = open_stream(rate, channels, device_id);
             if (!stream) {
                 rc = 1;
                 break;

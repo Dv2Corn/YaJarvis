@@ -21,9 +21,12 @@ struct State {
     sampled: Option<Instant>,
     data: Option<PathBuf>,
     live_at: Option<Instant>,
+    temp_at: Option<Instant>,
+    temp_val: f64,
     wifi_at: Option<Instant>,
     wifi_val: i32,
 }
+static FALLBACK_CACHE: Mutex<(f64, i32)> = Mutex::new((0.0, 0));
 #[derive(Default)]
 pub struct Telemetry {state:Mutex<State>}
 
@@ -37,12 +40,28 @@ impl Telemetry {
             loop {
                 timer.tick().await;let Some(metrics)=weak.upgrade()else{break;};
                 let root=data.clone();let Ok((mut sys,cpu))=tokio::task::spawn_blocking(move||read(&root)).await else{continue;};
+                if sys.temp_c==0.0 {
+                    sys.temp_c=metrics.resolve_temp().await;
+                }
                 if sys.wifi_dbm==0 {
                     sys.wifi_dbm=metrics.resolve_wifi().await;
                 }
                 metrics.record(sys,cpu,unix(),Instant::now());
             }
         });result
+    }
+    async fn resolve_temp(&self)->f64 {
+        let cached={
+            let state=self.state.lock().unwrap();
+            state.temp_at.is_some_and(|at|at.elapsed()<Duration::from_secs(EVERY)).then_some(state.temp_val)
+        };
+        if let Some(v)=cached {return v;}
+        let v=temp_fallback().await;
+        if v>0.0 {FALLBACK_CACHE.lock().unwrap().0=v;}
+        let mut state=self.state.lock().unwrap();
+        state.temp_at=Some(Instant::now());
+        state.temp_val=v;
+        v
     }
     async fn resolve_wifi(&self)->i32 {
         let cached={
@@ -51,6 +70,7 @@ impl Telemetry {
         };
         if let Some(v)=cached {return v;}
         let v=wifi_fallback().await;
+        if v!=0 {FALLBACK_CACHE.lock().unwrap().1=v;}
         let mut state=self.state.lock().unwrap();
         state.wifi_at=Some(Instant::now());
         state.wifi_val=v;
@@ -66,6 +86,9 @@ impl Telemetry {
         };
         let Some(root)=data else{return self.system();};
         let Ok((mut sys,_))=tokio::task::spawn_blocking(move||read(&root)).await else{return self.system();};
+        if sys.temp_c==0.0 {
+            sys.temp_c=self.resolve_temp().await;
+        }
         if sys.wifi_dbm==0 {
             sys.wifi_dbm=self.resolve_wifi().await;
         }
@@ -134,16 +157,69 @@ fn wireless(text:&str)->i32{
     }).unwrap_or(0)
 }
 fn rssi(text:&str)->i32{text.lines().find_map(|line|{let n=line.trim().strip_prefix("RSSI=")?.parse::<i32>().ok()?;(-119..0).contains(&n).then_some(n)}).unwrap_or(0)}
+fn parse_hardware_properties_temp(text:&str)->f64{
+    text.lines().find_map(|line|{
+        let rest=line.trim().strip_prefix("CPU temperatures:")?.trim();
+        let inner=rest.strip_prefix('[')?.split_once(']')?.0;
+        inner.split(',').filter_map(|s|s.trim().parse::<f64>().ok()).filter(|n|n.is_finite()&&(0.1..150.0).contains(n)).reduce(f64::max)
+    }).unwrap_or(0.0)
+}
+fn parse_android_connectivity_rssi(text:&str)->i32{
+    text.lines().find_map(|line|{
+        if !line.contains("Transports: WIFI") || !line.contains("state: CONNECTED/") {return None;}
+        let after=line.split_once("SignalStrength:")?.1.trim_start();
+        let tok=after.split(|c:char|c.is_whitespace()||matches!(c,','|']'|'}')).next()?;
+        let n=tok.parse::<i32>().ok()?;
+        (-119..0).contains(&n).then_some(n)
+    }).unwrap_or(0)
+}
+fn parse_android_wifi_info_rssi(text:&str)->i32{
+    text.lines().find_map(|line|{
+        let trimmed=line.trim();
+        if !trimmed.starts_with("mWifiInfo ") || !trimmed.contains("Supplicant state: COMPLETED") {return None;}
+        let after=trimmed.split_once("RSSI:")?.1.trim_start();
+        let tok=after.split(|c:char|c.is_whitespace()||c==',').next()?;
+        let n=tok.parse::<i32>().ok()?;
+        (-119..0).contains(&n).then_some(n)
+    }).unwrap_or(0)
+}
+async fn temp_fallback()->f64{
+    #[cfg(target_os="android")]
+    if let Ok(Ok(out))=tokio::time::timeout(Duration::from_secs(2),tokio::process::Command::new("dumpsys").arg("hardware_properties").kill_on_drop(true).output()).await {
+        if out.status.success(){return parse_hardware_properties_temp(&String::from_utf8_lossy(&out.stdout));}
+    }
+    0.0
+}
 async fn wifi_fallback()->i32{
     #[cfg(target_os="linux")]
     if let Ok(Ok(out))=tokio::time::timeout(Duration::from_secs(2),tokio::process::Command::new("wpa_cli").args(["-i","wlan0","signal_poll"]).kill_on_drop(true).output()).await {
         if out.status.success(){return rssi(&String::from_utf8_lossy(&out.stdout));}
     }
+    #[cfg(target_os="android")]
+    {
+        if let Ok(Ok(out))=tokio::time::timeout(Duration::from_secs(2),tokio::process::Command::new("dumpsys").arg("connectivity").kill_on_drop(true).output()).await {
+            if out.status.success(){
+                let v=parse_android_connectivity_rssi(&String::from_utf8_lossy(&out.stdout));
+                if v!=0 {return v;}
+            }
+        }
+        if let Ok(Ok(out))=tokio::time::timeout(Duration::from_secs(2),tokio::process::Command::new("dumpsys").arg("wifi").kill_on_drop(true).output()).await {
+            if out.status.success(){return parse_android_wifi_info_rssi(&String::from_utf8_lossy(&out.stdout));}
+        }
+    }
     0
 }
 #[cfg(feature = "lua")]
 pub fn snapshot(data: &Path) -> System {
-    read(data).0
+    let mut sys = read(data).0;
+    let (cached_temp, cached_wifi) = *FALLBACK_CACHE.lock().unwrap();
+    if sys.temp_c == 0.0 && cached_temp > 0.0 {
+        sys.temp_c = cached_temp;
+    }
+    if sys.wifi_dbm == 0 && cached_wifi != 0 {
+        sys.wifi_dbm = cached_wifi;
+    }
+    sys
 }
 
 fn read(data:&Path)->(System,Option<Cpu>){
@@ -197,5 +273,16 @@ fn disk(path:&Path)->(u64,u64){
         assert_eq!(stats.state.lock().unwrap().points.len(),KEEP);let count=stats.since(86400).len();assert_eq!(count,KEEP);
         stats.record(System{temp_c:42.0,..Default::default()},None,now,start+Duration::from_secs((KEEP as u64+1)*EVERY+1));
         assert_eq!(stats.system().temp_c,42.0);assert_eq!(stats.state.lock().unwrap().points.len(),KEEP);
+    }
+    #[test]fn android_dumpsys_fallbacks_parse_temp_and_wifi(){
+        let hw="****** Dump of HardwarePropertiesManagerService ******\nCPU temperatures: [45.3]\nCPU throttling temperatures: [75.0]\n";
+        assert_eq!(parse_hardware_properties_temp(hw),45.3);
+        assert_eq!(parse_hardware_properties_temp("CPU temperatures: []\n"),0.0);
+        let conn="  NetworkAgentInfo{ ni{[type: WIFI[], state: CONNECTED/CONNECTED]} nc{[ Transports: WIFI SignalStrength: -33 SSID: \"ExampleNet\"]} }\n";
+        assert_eq!(parse_android_connectivity_rssi(conn),-33);
+        let disc="  NetworkAgentInfo{ ni{[type: WIFI[], state: DISCONNECTED/DISCONNECTED]} nc{[ Transports: WIFI SignalStrength: -40]} }\n";
+        assert_eq!(parse_android_connectivity_rssi(disc),0);
+        let winfo="mWifiInfo SSID: ExampleNet, BSSID: 00:11:22:33:44:55, Supplicant state: COMPLETED, RSSI: -38, Link speed: 300Mbps\n";
+        assert_eq!(parse_android_wifi_info_rssi(winfo),-38);
     }
 }

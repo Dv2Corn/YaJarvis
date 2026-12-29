@@ -1150,7 +1150,7 @@ pub async fn room_eq(State(app):State<App>) -> Response {
 }
 
 pub async fn vqe_get() -> Json<Value> {
-    let st = tokio::task::spawn_blocking(crate::vqe_ctl::status)
+    let st = tokio::task::spawn_blocking(crate::vqe_ctl::status_fresh)
         .await
         .ok()
         .flatten()

@@ -413,8 +413,332 @@ fn wait_and_sync_mute(last_stamp: &mut Option<(u64, u64, i64, i64)>) {
 }
 
 pub fn status() -> Option<VqeStatus> {
-    let raw = request(&json!({"op": "status"}), 400).ok()?;
-    parse_status(&raw)
+    if let Ok(raw) = request(&json!({"op": "status"}), 400)
+        && let Some(st) = parse_status(&raw)
+    {
+        return Some(st);
+    }
+    #[cfg(target_os = "android")]
+    {
+        return cached_android_status();
+    }
+    #[cfg(not(target_os = "android"))]
+    None
+}
+
+/// Свежий статус для ручной проверки в веб-панели (`GET /api/hw/vqe`):
+/// на Android снимает актуальный замер всех капсул с `yio_audio:9850`.
+pub fn status_fresh() -> Option<VqeStatus> {
+    if let Ok(raw) = request(&json!({"op": "status"}), 400)
+        && let Some(st) = parse_status(&raw)
+    {
+        return Some(st);
+    }
+    #[cfg(target_os = "android")]
+    {
+        return refresh_android_mics();
+    }
+    #[cfg(not(target_os = "android"))]
+    None
+}
+
+#[cfg(any(target_os = "android", test))]
+mod yio_mics {
+    use super::VqeStatus;
+    use crate::mic_stats::Block;
+
+    fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+        let mut val = 0u64;
+        let mut shift = 0u32;
+        while *pos < buf.len() && shift <= 63 {
+            let b = buf[*pos];
+            *pos += 1;
+            val |= u64::from(b & 0x7f) << shift;
+            if (b & 0x80) == 0 {
+                return Some(val);
+            }
+            shift += 7;
+        }
+        None
+    }
+
+    fn skip_field(buf: &[u8], pos: &mut usize, wt: u8) -> Option<()> {
+        match wt {
+            0 => {
+                read_varint(buf, pos)?;
+                Some(())
+            }
+            1 => {
+                *pos = pos.checked_add(8)?;
+                (*pos <= buf.len()).then_some(())
+            }
+            2 => {
+                let len = usize::try_from(read_varint(buf, pos)?).ok()?;
+                *pos = pos.checked_add(len)?;
+                (*pos <= buf.len()).then_some(())
+            }
+            5 => {
+                *pos = pos.checked_add(4)?;
+                (*pos <= buf.len()).then_some(())
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn pcm_dbfs(pcm: &[u8]) -> f32 {
+        let samples = pcm.len() / 2;
+        if samples == 0 {
+            return -140.0;
+        }
+        let mut sum_sq = 0.0f64;
+        for chunk in pcm.chunks_exact(2) {
+            let s = f64::from(i16::from_le_bytes([chunk[0], chunk[1]]));
+            sum_sq += s * s;
+        }
+        let rms = (sum_sq / samples as f64).sqrt();
+        if rms <= 0.0 {
+            -140.0
+        } else {
+            (20.0 * (rms / 32768.0).log10()).clamp(-140.0, 0.0) as f32
+        }
+    }
+
+    /// Извлекает уровни `raw_mic_0..N` и активного референса (`lb_0`/`lb_1`/`raw_spk_0`/`raw_spk_1`)
+    /// из одного пакета `QuasarMessage` (`field 158: IOAudioChannels`).
+    pub(super) fn parse_packet_block(pkt: &[u8]) -> Option<Block> {
+        let mut mics: [Option<f32>; 16] = [None; 16];
+        let mut max_idx: Option<usize> = None;
+        let mut spk_max: Option<f32> = None;
+        let mut pos = 0usize;
+
+        while pos < pkt.len() {
+            let tag = read_varint(pkt, &mut pos)?;
+            let fn_num = tag >> 3;
+            let wt = (tag & 7) as u8;
+            if fn_num == 158 && wt == 2 {
+                let slen = usize::try_from(read_varint(pkt, &mut pos)?).ok()?;
+                let end = pos.checked_add(slen)?;
+                if end > pkt.len() {
+                    return None;
+                }
+                let sub = &pkt[pos..end];
+                pos = end;
+
+                let mut sp = 0usize;
+                while sp < sub.len() {
+                    let ctag = read_varint(sub, &mut sp)?;
+                    let cfn = ctag >> 3;
+                    let cwt = (ctag & 7) as u8;
+                    if cfn == 1 && cwt == 2 {
+                        let clen = usize::try_from(read_varint(sub, &mut sp)?).ok()?;
+                        let cend = sp.checked_add(clen)?;
+                        if cend > sub.len() {
+                            return None;
+                        }
+                        let ch = &sub[sp..cend];
+                        sp = cend;
+
+                        let mut cp = 0usize;
+                        let mut name: Option<&str> = None;
+                        let mut pcm: Option<&[u8]> = None;
+                        while cp < ch.len() {
+                            let ftag = read_varint(ch, &mut cp)?;
+                            let ffn = ftag >> 3;
+                            let fwt = (ftag & 7) as u8;
+                            if ffn == 2 && fwt == 2 {
+                                let l = usize::try_from(read_varint(ch, &mut cp)?).ok()?;
+                                let e = cp.checked_add(l)?;
+                                if e > ch.len() {
+                                    return None;
+                                }
+                                name = std::str::from_utf8(&ch[cp..e]).ok();
+                                cp = e;
+                            } else if ffn == 3 && fwt == 2 {
+                                let l = usize::try_from(read_varint(ch, &mut cp)?).ok()?;
+                                let e = cp.checked_add(l)?;
+                                if e > ch.len() {
+                                    return None;
+                                }
+                                pcm = Some(&ch[cp..e]);
+                                cp = e;
+                            } else {
+                                skip_field(ch, &mut cp, fwt)?;
+                            }
+                        }
+
+                        if let (Some(nm), Some(data)) = (name, pcm)
+                            && data.len() >= 2
+                        {
+                            if let Some(idx_str) = nm.strip_prefix("raw_mic_")
+                                && let Ok(idx) = idx_str.parse::<usize>()
+                                && idx < mics.len()
+                            {
+                                mics[idx] = Some(pcm_dbfs(data));
+                                max_idx = Some(max_idx.map_or(idx, |m| m.max(idx)));
+                            } else if matches!(nm, "lb_0" | "lb_1" | "raw_spk_0" | "raw_spk_1") {
+                                let db = pcm_dbfs(data);
+                                spk_max = Some(spk_max.map_or(db, |cur| cur.max(db)));
+                            }
+                        }
+                    } else {
+                        skip_field(sub, &mut sp, cwt)?;
+                    }
+                }
+            } else {
+                skip_field(pkt, &mut pos, wt)?;
+            }
+        }
+
+        let count = max_idx? + 1;
+        let mut out_mics = Vec::with_capacity(count);
+        for slot in mics.iter().take(count) {
+            out_mics.push((*slot)?);
+        }
+        Some(Block {
+            mics: out_mics,
+            spk: spk_max.unwrap_or(-120.0),
+        })
+    }
+
+    pub(super) fn status_from_blocks(blocks: &[Block], total_frames: u64) -> Option<VqeStatus> {
+        let first = blocks.first()?;
+        let n = first.mics.len();
+        if n == 0 {
+            return None;
+        }
+        let mut levels = Vec::with_capacity(n);
+        for c in 0..n {
+            let mut sum_p = 0.0f64;
+            let mut cnt = 0usize;
+            for b in blocks {
+                if let Some(&db) = b.mics.get(c)
+                    && db.is_finite()
+                {
+                    sum_p += 10f64.powf(f64::from(db) / 10.0);
+                    cnt += 1;
+                }
+            }
+            if cnt == 0 {
+                return None;
+            }
+            levels.push(10.0 * (sum_p / cnt as f64).max(1e-14).log10());
+        }
+
+        let all_silent = levels.iter().all(|&l| l <= -110.0);
+        let mut sorted = levels.clone();
+        sorted.sort_by(f64::total_cmp);
+        let med = sorted[sorted.len() / 2];
+
+        let mic_health: Vec<f64> = if all_silent {
+            vec![0.0; n]
+        } else {
+            levels
+                .iter()
+                .map(|&lvl| {
+                    if lvl <= -110.0 {
+                        0.0
+                    } else if lvl >= med {
+                        (1.0 - (lvl - med) * 0.005).clamp(0.96, 1.0)
+                    } else {
+                        (1.0 - (med - lvl) / 25.0).clamp(0.0, 1.0)
+                    }
+                })
+                .collect()
+        };
+        let degraded = !all_silent && mic_health.iter().any(|&h| h < 0.5);
+
+        Some(VqeStatus {
+            available: true,
+            preset: "yio_audio".into(),
+            degraded,
+            mic_health,
+            frames: total_frames,
+            muted: all_silent,
+            device: "127.0.0.1:9850".into(),
+            channels: n as u32,
+            mic_channels: n as u32,
+            speaker_channels: 2,
+            rate: 16000,
+            ..VqeStatus::default()
+        })
+    }
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_VQE_STATE: std::sync::OnceLock<
+    std::sync::Mutex<(Option<(std::time::Instant, VqeStatus)>, u64)>,
+> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+fn cached_android_status() -> Option<VqeStatus> {
+    let lock = ANDROID_VQE_STATE.get_or_init(|| std::sync::Mutex::new((None, 0)));
+    let guard = lock.lock().ok()?;
+    guard
+        .0
+        .as_ref()
+        .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(90))
+        .map(|(_, st)| st.clone())
+}
+
+#[cfg(target_os = "android")]
+pub fn refresh_android_mics() -> Option<VqeStatus> {
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+    use std::time::{Duration, Instant};
+
+    let lock = ANDROID_VQE_STATE.get_or_init(|| std::sync::Mutex::new((None, 0)));
+    let mut guard = lock.lock().ok()?;
+    if let Some((at, ref st)) = guard.0
+        && at.elapsed() < Duration::from_millis(900)
+    {
+        return Some(st.clone());
+    }
+
+    let port: u16 = std::env::var("JARVIS_YIO_AUDIO_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(9850);
+    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+
+    // QuasarMessage { 159: IOChannelRequest { 2: EmptyMessage (raw mics + loopback) } }
+    const SUB_ALL: [u8; 9] = [0x05, 0x00, 0x00, 0x00, 0xfa, 0x09, 0x02, 0x12, 0x00];
+    stream.write_all(&SUB_ALL).ok()?;
+
+    let deadline = Instant::now() + Duration::from_millis(560);
+    let mut blocks = Vec::with_capacity(9);
+    let mut pkt = Vec::new();
+    while blocks.len() < 8 && Instant::now() < deadline {
+        let mut hdr = [0u8; 4];
+        if stream.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let plen = u32::from_le_bytes(hdr) as usize;
+        if plen == 0 || plen > 262_144 {
+            break;
+        }
+        pkt.resize(plen, 0);
+        if stream.read_exact(&mut pkt).is_err() {
+            break;
+        }
+        if let Some(b) = yio_mics::parse_packet_block(&pkt) {
+            blocks.push(b);
+        }
+    }
+    drop(stream);
+
+    if blocks.is_empty() {
+        return guard.0.as_ref().map(|(_, st)| st.clone());
+    }
+    guard.1 = guard.1.saturating_add(blocks.len() as u64);
+    let st = yio_mics::status_from_blocks(&blocks, guard.1)?;
+    guard.0 = Some((Instant::now(), st.clone()));
+    drop(guard);
+
+    crate::mic_stats::record_probed_blocks(&blocks);
+    Some(st)
 }
 
 pub fn loopback_test() -> Result<Value, String> {
@@ -748,5 +1072,66 @@ mod tests {
         assert!(verify_no_alice_ready_at(&dir, Some("arm64")).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_yio_multichannel_mics_and_computes_7mic_health() {
+        fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+            while v >= 0x80 {
+                out.push((v as u8 & 0x7f) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        fn make_channel(ch_type: u64, name: &str, sample: i16, count: usize) -> Vec<u8> {
+            let mut ch = Vec::new();
+            push_varint(&mut ch, (1 << 3) | 0);
+            push_varint(&mut ch, ch_type);
+            push_varint(&mut ch, (2 << 3) | 2);
+            push_varint(&mut ch, name.len() as u64);
+            ch.extend_from_slice(name.as_bytes());
+            push_varint(&mut ch, (3 << 3) | 2);
+            push_varint(&mut ch, (count * 2) as u64);
+            for _ in 0..count {
+                ch.extend_from_slice(&sample.to_le_bytes());
+            }
+            let mut wrap = Vec::new();
+            push_varint(&mut wrap, (1 << 3) | 2);
+            push_varint(&mut wrap, ch.len() as u64);
+            wrap.extend_from_slice(&ch);
+            wrap
+        }
+        fn make_pkt(amps: &[i16; 7], lb_amp: i16) -> Vec<u8> {
+            let mut sub = Vec::new();
+            for (i, &amp) in amps.iter().enumerate() {
+                sub.extend_from_slice(&make_channel(1, &format!("raw_mic_{i}"), amp, 256));
+            }
+            sub.extend_from_slice(&make_channel(4, "lb_0", lb_amp, 256));
+            sub.extend_from_slice(&make_channel(4, "raw_spk_0", 0, 256));
+            let mut pkt = Vec::new();
+            push_varint(&mut pkt, (158 << 3) | 2);
+            push_varint(&mut pkt, sub.len() as u64);
+            pkt.extend_from_slice(&sub);
+            pkt
+        }
+
+        // Healthy 7-mic array with active AUX loopback (lb_0 loud, raw_spk_0 silent)
+        let pkt_ok = make_pkt(&[750, 740, 735, 720, 710, 725, 730], 2100);
+        let blk_ok = yio_mics::parse_packet_block(&pkt_ok).expect("7-mic block");
+        assert_eq!(blk_ok.mics.len(), 7);
+        assert!(blk_ok.spk > -30.0, "must pick active lb_0 over muted raw_spk_0: {}", blk_ok.spk);
+
+        let st_ok = yio_mics::status_from_blocks(std::slice::from_ref(&blk_ok), 8).unwrap();
+        assert!(st_ok.available && !st_ok.degraded && !st_ok.muted);
+        assert_eq!(st_ok.mic_channels, 7);
+        assert!(st_ok.mic_health.iter().all(|&h| h >= 0.96), "{:?}", st_ok.mic_health);
+
+        // Capsule #4 degraded (-22 dB below median) -> flagged < 0.5 and degraded = true
+        let pkt_bad = make_pkt(&[750, 740, 735, 50, 710, 725, 730], 0);
+        let blk_bad = yio_mics::parse_packet_block(&pkt_bad).unwrap();
+        let st_bad = yio_mics::status_from_blocks(&[blk_bad], 16).unwrap();
+        assert!(st_bad.degraded);
+        assert!(st_bad.mic_health[3] < 0.5, "{:?}", st_bad.mic_health);
+        assert!(st_bad.mic_health[0] > 0.95);
     }
 }

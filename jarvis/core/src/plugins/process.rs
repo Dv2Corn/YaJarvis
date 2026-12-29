@@ -1150,5 +1150,4 @@ fn main() -> io::Result<()> {
             std::net::Ipv4Addr::new(9, 9, 9, 9)
         );
     }
-    }
 }

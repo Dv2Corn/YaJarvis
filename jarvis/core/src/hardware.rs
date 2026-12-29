@@ -19,6 +19,8 @@ pub fn station_model() -> &'static Model {
                 Some(rest[..rest.find('"')?].to_string())
             })
             .unwrap_or_else(|| read("/etc/buildname"));
+        #[cfg(target_os = "android")]
+        let product = if product.trim().is_empty() { android_product() } else { product };
         detect(
             &read("/proc/device-tree/compatible"),
             &read("/proc/device-tree/amlogic-dt-id"),
@@ -26,6 +28,19 @@ pub fn station_model() -> &'static Model {
             &read("/proc/device-tree/model"),
         )
     })
+}
+
+#[cfg(target_os = "android")]
+fn android_product() -> String {
+    for key in ["ro.yndx.quasar.platform", "ro.product.device", "ro.product.model"] {
+        if let Ok(out) = std::process::Command::new("/system/bin/getprop").arg(key).output() {
+            let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !val.is_empty() {
+                return val;
+            }
+        }
+    }
+    String::new()
 }
 
 /// Use only a percentage actually published by the battery driver. Never

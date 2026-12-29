@@ -555,18 +555,39 @@ fn follow_logs_loop(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'stati
         })
         .collect();
     loop {
+        if items.is_empty() {
+            return;
+        }
         std::thread::sleep(Duration::from_millis(250));
+        let mut denied_any = false;
         for it in &mut items {
-            let Ok(st) = std::fs::metadata(it.path) else { continue };
+            let st = match std::fs::metadata(it.path) {
+                Ok(st) => st,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    it.path = "";
+                    denied_any = true;
+                    continue;
+                }
+                Err(_) => continue,
+            };
             let ino = inode(&st);
             if it.cur.as_ref().is_none_or(|(i, _)| *i != ino) {
-                let Ok(mut f) = std::fs::File::open(it.path) else { continue };
-                if it.first {
-                    let _ = f.seek(SeekFrom::End(0));
-                    it.first = false;
+                match std::fs::File::open(it.path) {
+                    Ok(mut f) => {
+                        if it.first {
+                            let _ = f.seek(SeekFrom::End(0));
+                            it.first = false;
+                        }
+                        it.part.clear();
+                        it.cur = Some((ino, BufReader::with_capacity(8192, f)));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        it.path = "";
+                        denied_any = true;
+                        continue;
+                    }
+                    Err(_) => continue,
                 }
-                it.part.clear();
-                it.cur = Some((ino, BufReader::with_capacity(8192, f)));
             }
             let (_, rd) = it.cur.as_mut().unwrap();
             loop {
@@ -579,6 +600,9 @@ fn follow_logs_loop(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'stati
                     Ok(_) => {}
                 }
             }
+        }
+        if denied_any {
+            items.retain(|it| !it.path.is_empty());
         }
     }
 }
@@ -627,7 +651,15 @@ fn voice_daemon_processes() -> impl Iterator<Item = (std::path::PathBuf, bool)> 
 }
 
 pub(crate) fn voice_daemon_running() -> bool {
-    voice_daemon_processes().next().is_some()
+    if voice_daemon_processes().next().is_some() {
+        return true;
+    }
+    #[cfg(target_os = "android")]
+    {
+        return crate::speakervol::is_alice_available();
+    }
+    #[cfg(not(target_os = "android"))]
+    false
 }
 
 /// Запущена ли Алиса. Список процессов читаем не чаще раза в две секунды.
@@ -657,7 +689,22 @@ fn firmware_clock_on(raw: &str) -> bool {
 
 /// Есть ли запущенная Алиса, чьи часы ещё активны по настройкам прошивки.
 pub(crate) fn alice_owns_clock() -> bool {
-    present() && std::fs::read_to_string(CLOCK_SETTINGS).map_or(true, |raw| firmware_clock_on(&raw))
+    static CLOCK_DENIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !present() {
+        return false;
+    }
+    if CLOCK_DENIED.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    match std::fs::read_to_string(CLOCK_SETTINGS) {
+        Ok(raw) => firmware_clock_on(&raw),
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                CLOCK_DENIED.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            true
+        }
+    }
 }
 
 /// Кольцо рисует сама Алиса (настройка «Стандартные анимации»). Читает подсветка музыки.

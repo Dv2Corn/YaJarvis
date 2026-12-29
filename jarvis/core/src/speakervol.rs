@@ -347,7 +347,7 @@ static FINE: LazyLock<Mutex<Option<(f64, i64)>>> = LazyLock::new(Mutex::default)
 /// С Алисой или во время будильника — обычный шаг на целый уровень.
 pub fn step_volume_fine(dir: i64) -> f64 {
     note_user_volume_change();
-    if is_alarm_vol_active() || is_alice_available() {
+    if is_alarm_vol_active() || (is_alice_available() && !direct_mixer_with_alice()) {
         return step_volume(dir) as f64;
     }
     let _write = VOLUME_WRITE.lock().unwrap();
@@ -386,8 +386,8 @@ pub fn speaker_percent() -> Option<i64> {
     let fine = if alarm_active_level().is_some() || ducked_level().is_some() {
         None
     } else {
-        let pct_now = master_percent();
-        FINE.lock().unwrap().filter(|&(_, pct)| Some(pct) == pct_now).map(|(level, _)| level)
+        let entry = *FINE.lock().unwrap();
+        entry.and_then(|(level, pct)| (master_percent() == Some(pct)).then_some(level))
     };
     let level = fine.or_else(|| speaker_volume().map(|l| l as f64))?;
     Some(((level * 2.0).round() * 5.0) as i64)
@@ -437,7 +437,7 @@ fn apply_volume_percent(pct: i64) -> Result<i64, String> {
     let pct = normalize_volume_percent(pct);
     let level = pct as f64 / 10.0;
     let _write = VOLUME_WRITE.lock().unwrap();
-    if is_alarm_vol_active() || is_alice_available() {
+    if is_alarm_vol_active() || (is_alice_available() && !direct_mixer_with_alice()) {
         let lvl = level.round() as i64;
         apply_volume_level(lvl)?;
         return Ok(lvl * 10);
@@ -460,7 +460,7 @@ pub fn set_volume_level_fine(level: f64) -> Result<f64, String> {
     note_user_volume_change();
     let level = if level.is_finite() { level.clamp(0.0, 10.0) } else { 0.0 };
     let _write = VOLUME_WRITE.lock().unwrap();
-    if is_alarm_vol_active() || is_alice_available() {
+    if is_alarm_vol_active() || (is_alice_available() && !direct_mixer_with_alice()) {
         let lvl = level.round() as i64;
         apply_volume_level(lvl)?;
         return Ok(lvl as f64);
@@ -495,8 +495,9 @@ pub fn current_fine_level() -> f64 {
     let fresh = LIVE_VOL.lock().unwrap().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4));
     let cached = FINE.lock().unwrap().filter(|_| fresh).map(|(level, _)| level);
     cached.unwrap_or_else(|| {
-        let pct_now = master_percent();
-        FINE.lock().unwrap().filter(|&(_, pct)| Some(pct) == pct_now).map(|(level, _)| level)
+        let entry = *FINE.lock().unwrap();
+        entry
+            .and_then(|(level, pct)| (master_percent() == Some(pct)).then_some(level))
             .unwrap_or_else(|| speaker_volume().unwrap_or(5) as f64)
     })
 }
@@ -519,6 +520,17 @@ pub fn update_live_volume(level_0_10: f64) {
     if level_0_10.is_finite() {
         let clamped = level_0_10.clamp(0.0, 10.0);
         *LIVE_VOL.lock().unwrap() = Some((clamped, Instant::now()));
+        *FINE.lock().unwrap() = None;
+        #[cfg(target_os = "android")]
+        {
+            *ANDROID_MASTER_CACHE.lock().unwrap() = None;
+            let mut v = VOL.lock().unwrap();
+            if !v.busy {
+                v.set = None;
+                v.set_at = None;
+                v.own = None;
+            }
+        }
         static LAST_LIVE_PCT: LazyLock<Mutex<Option<i64>>> = LazyLock::new(Mutex::default);
         let pct = ((clamped * 2.0).round() * 5.0) as i64;
         let prev = LAST_LIVE_PCT.lock().unwrap().replace(pct);
@@ -533,7 +545,7 @@ fn live_volume() -> Option<f64> {
         .lock()
         .unwrap()
         .as_ref()
-        .filter(|(_, at)| at.elapsed() < Duration::from_secs(15))
+        .filter(|(_, at)| cfg!(target_os = "android") || at.elapsed() < Duration::from_secs(15))
         .map(|(v, _)| *v)
 }
 
@@ -619,16 +631,27 @@ const MARKER: &str = "Changed volume to ";
 
 /// Самая свежая по времени строка с уровнем из всех журналов: уровень и её метка.
 fn alice_volume_log() -> (Option<f64>, String) {
+    static LOGS_DENIED: AtomicBool = AtomicBool::new(false);
+    if LOGS_DENIED.load(Ordering::Relaxed) {
+        return (None, String::new());
+    }
     let mut meta = [(0u64, 0u64); 4];
     for (i, p) in VOL_LOGS.iter().enumerate() {
-        if let Ok(m) = std::fs::metadata(p) {
-            let mtime = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs().saturating_mul(1_000_000_000).saturating_add(d.subsec_nanos() as u64))
-                .unwrap_or(0);
-            meta[i] = (m.len(), mtime);
+        match std::fs::metadata(p) {
+            Ok(m) => {
+                let mtime = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs().saturating_mul(1_000_000_000).saturating_add(d.subsec_nanos() as u64))
+                    .unwrap_or(0);
+                meta[i] = (m.len(), mtime);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                LOGS_DENIED.store(true, Ordering::Relaxed);
+                return (None, String::new());
+            }
+            Err(_) => {}
         }
     }
     if meta == [(0, 0); 4] {
@@ -778,27 +801,107 @@ fn run_amixer(tail: &[&str]) -> Result<std::process::Output, String> {
     }
 }
 
+fn parse_android_media_volume(s: &str) -> Option<i64> {
+    s.lines().find_map(|line| {
+        let rest = line.split_once("volume is ")?.1;
+        let num = rest.split_whitespace().next()?;
+        let pct = num.parse::<i64>().ok()?;
+        (0..=100).contains(&pct).then_some(pct)
+    })
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_MASTER_CACHE: LazyLock<Mutex<Option<(i64, Instant)>>> = LazyLock::new(Mutex::default);
+#[cfg(target_os = "android")]
+static ANDROID_PRE_MUTE: LazyLock<Mutex<Option<i64>>> = LazyLock::new(Mutex::default);
+
+#[cfg(target_os = "android")]
+fn android_media_get() -> Option<i64> {
+    if let Some((pct, at)) = *ANDROID_MASTER_CACHE.lock().unwrap()
+        && at.elapsed() < Duration::from_secs(3)
+    {
+        return Some(pct);
+    }
+    let out = Command::new("/system/bin/media")
+        .args(["volume", "--stream", "3", "--get"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let pct = parse_android_media_volume(&String::from_utf8_lossy(&out.stdout))?;
+    *ANDROID_MASTER_CACHE.lock().unwrap() = Some((pct, Instant::now()));
+    Some(pct)
+}
+
+#[cfg(target_os = "android")]
+fn android_media_set(arg: &str) -> Result<Option<i64>, String> {
+    let pct = match arg {
+        "mute" => {
+            if let Some(cur) = android_media_get().filter(|&p| p > 0) {
+                *ANDROID_PRE_MUTE.lock().unwrap() = Some(cur);
+            }
+            0
+        }
+        "unmute" => ANDROID_PRE_MUTE
+            .lock()
+            .unwrap()
+            .take()
+            .or_else(|| android_media_get().filter(|&p| p > 0))
+            .unwrap_or(45),
+        _ => arg
+            .strip_suffix('%')
+            .and_then(|n| n.trim().parse::<i64>().ok())
+            .ok_or_else(|| format!("неизвестная команда громкости Android: {arg}"))?
+            .clamp(0, 100),
+    };
+    let out = Command::new("/system/bin/media")
+        .args(["volume", "--stream", "3", "--set", &pct.to_string()])
+        .output()
+        .map_err(|e| format!("media volume: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("media volume ({}): {}", out.status, err.trim()));
+    }
+    *ANDROID_MASTER_CACHE.lock().unwrap() = Some((pct, Instant::now()));
+    Ok(Some(pct))
+}
+
 /// Регулятор Master в процентах.
 fn master_percent() -> Option<i64> {
-    if crate::mini1::has_master() {
-        return crate::mini1::master(None).ok().map(crate::mini1::pct);
+    #[cfg(target_os = "android")]
+    {
+        return android_media_get();
     }
-    // -c 0 — сразу карта колонки: без него amixer разбирает весь конфиг ALSA и во время музыки думает 2+ с
-    let out = run_amixer(&["sget", "Master"]).ok()?;
-    let s = String::from_utf8_lossy(&out.stdout);
-    let i = s.find('[')?;
-    let rest = &s[i + 1..];
-    let j = rest.find("%]")?;
-    rest[..j].parse().ok()
+    #[cfg(not(target_os = "android"))]
+    {
+        if crate::mini1::has_master() {
+            return crate::mini1::master(None).ok().map(crate::mini1::pct);
+        }
+        // -c 0 — сразу карта колонки: без него amixer разбирает весь конфиг ALSA и во время музыки думает 2+ с
+        let out = run_amixer(&["sget", "Master"]).ok()?;
+        let s = String::from_utf8_lossy(&out.stdout);
+        let i = s.find('[')?;
+        let rest = &s[i + 1..];
+        let j = rest.find("%]")?;
+        rest[..j].parse().ok()
+    }
 }
 
 /// Master и его уровень в дБ: «Playback 140 [55%] [-23.00dB]».
 fn master_state() -> Option<(i64, Option<f64>)> {
-    if crate::mini1::has_master() {
-        return crate::mini1::master(None).ok().map(|s| (crate::mini1::pct(s), None));
+    #[cfg(target_os = "android")]
+    {
+        return android_media_get().map(|p| (p, None));
     }
-    let out = run_amixer(&["sget", "Master"]).ok()?;
-    parse_master(&String::from_utf8_lossy(&out.stdout))
+    #[cfg(not(target_os = "android"))]
+    {
+        if crate::mini1::has_master() {
+            return crate::mini1::master(None).ok().map(|s| (crate::mini1::pct(s), None));
+        }
+        let out = run_amixer(&["sget", "Master"]).ok()?;
+        parse_master(&String::from_utf8_lossy(&out.stdout))
+    }
 }
 
 fn parse_master(s: &str) -> Option<(i64, Option<f64>)> {
@@ -1088,22 +1191,37 @@ pub fn duck_end() {
 /// Выставить Master одним запуском amixer и сразу узнать, какой процент получился
 /// (amixer печатает новое состояние; округление до шага регулятора видно только там).
 fn amixer_set_read(value: &str) -> Result<Option<i64>, String> {
-    if crate::mini1::has_master() {
-        return mini1_set_arg(value).map(|s| Some(crate::mini1::pct(s)));
+    #[cfg(target_os = "android")]
+    {
+        return android_media_set(value);
     }
-    let out = run_amixer(&["sset", "Master", value])?;
-    Ok(parse_master(&String::from_utf8_lossy(&out.stdout)).map(|(pct, _)| pct))
+    #[cfg(not(target_os = "android"))]
+    {
+        if crate::mini1::has_master() {
+            return mini1_set_arg(value).map(|s| Some(crate::mini1::pct(s)));
+        }
+        let out = run_amixer(&["sset", "Master", value])?;
+        Ok(parse_master(&String::from_utf8_lossy(&out.stdout)).map(|(pct, _)| pct))
+    }
 }
 
 fn amixer_set(args: &[&str]) -> Result<(), String> {
-    if crate::mini1::has_master() {
+    #[cfg(target_os = "android")]
+    {
         let arg = args.first().copied().ok_or("пустая команда громкости")?;
-        return mini1_set_arg(arg).map(|_| ());
+        return android_media_set(arg).map(|_| ());
     }
-    let mut full = Vec::with_capacity(2 + args.len());
-    full.extend_from_slice(&["sset", "Master"]);
-    full.extend_from_slice(args);
-    run_amixer(&full).map(|_| ())
+    #[cfg(not(target_os = "android"))]
+    {
+        if crate::mini1::has_master() {
+            let arg = args.first().copied().ok_or("пустая команда громкости")?;
+            return mini1_set_arg(arg).map(|_| ());
+        }
+        let mut full = Vec::with_capacity(2 + args.len());
+        full.extend_from_slice(&["sset", "Master"]);
+        full.extend_from_slice(args);
+        run_amixer(&full).map(|_| ())
+    }
 }
 
 static SAVED_VOLUME: OnceLock<PathBuf> = OnceLock::new();
@@ -1248,7 +1366,7 @@ pub fn hardware_status() -> serde_json::Value {
         master_percent()
     };
     serde_json::json!({
-        "backend": if mini1 { "mini1-pcm" } else { "amixer" },
+        "backend": if cfg!(target_os = "android") { "android-media" } else if mini1 { "mini1-pcm" } else { "amixer" },
         "mini1_supported": crate::mini1::supported(),
         "mini1_step": mini1_step,
         "master_pct": master_pct,
@@ -1652,6 +1770,10 @@ fn mini1_direct_active() -> bool {
     crate::mini1::has_master() && MINI1_ALICE_DIRECT.load(Ordering::Acquire)
 }
 
+fn direct_mixer_with_alice() -> bool {
+    cfg!(target_os = "android") || mini1_direct_active()
+}
+
 fn should_fallback_mini1_direct(has_mini1_master: bool, log_changed: bool, master_changed: bool) -> bool {
     has_mini1_master && !log_changed && !master_changed
 }
@@ -1668,7 +1790,7 @@ fn mini1_direct_fallback(lvl: i64) -> Result<i64, String> {
 pub fn set_volume_verified(lvl: i64) -> Result<i64, String> {
     note_user_volume_change();
     let clamped = lvl.clamp(0, 10);
-    if is_alarm_vol_active() || !is_alice_available() || mini1_direct_active() {
+    if is_alarm_vol_active() || !is_alice_available() || direct_mixer_with_alice() {
         let _write = VOLUME_WRITE.lock().unwrap();
         if let Some(res) = set_alarm_volume(clamped) {
             res?;
@@ -1705,7 +1827,7 @@ fn apply_volume_level(lvl: i64) -> Result<(), String> {
     if let Some(result) = set_alarm_volume(lvl) {
         return result;
     }
-    if is_alice_available() && !mini1_direct_active() {
+    if is_alice_available() && !direct_mixer_with_alice() {
         queue_alice_volume(lvl);
         return Ok(());
     }
@@ -2155,6 +2277,11 @@ pcm.dmix_spk {
         assert_eq!(parse_master(out), Some((55, Some(-23.0))));
         assert_eq!(parse_master("  Mono: Playback 64 [25%]\n"), Some((25, None)));
         assert_eq!(parse_master("nothing"), None);
+        assert_eq!(
+            parse_android_media_volume("[v] will control stream=3 (STREAM_MUSIC)\n[v] volume is 47 in range [0..100]\n"),
+            Some(47)
+        );
+        assert_eq!(parse_android_media_volume("no volume"), None);
     }
 
     #[test]

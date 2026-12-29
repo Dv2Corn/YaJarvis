@@ -96,6 +96,51 @@ class Loopback(unittest.TestCase):
             proc.terminate()
             self.assertEqual(proc.wait(timeout=2), 0)
 
+    def test_raw_and_multi_sockets(self):
+        raw_sock = self.data / "raw_mic.sock"
+        multi_sock = self.data / "multi.sock"
+        exe = self.command[0]
+        cmd = [exe, "--sock", self.sock, "--raw-sock", raw_sock, "--raw-gain", "4",
+               "--multi-sock", multi_sock,
+               "--port", str(self.server.getsockname()[1]), "--fallback-port", "0",
+               "--first-frame-timeout", "1"]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as r_vqe, \
+             socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as r_raw, \
+             socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as r_multi:
+            for s, p in ((r_vqe, self.sock), (r_raw, raw_sock), (r_multi, multi_sock)):
+                s.bind(str(p))
+                s.settimeout(2)
+            proc = subprocess.Popen(cmd)
+            self.addCleanup(stop, proc)
+            peer, _ = self.server.accept()
+            self.addCleanup(peer.close)
+            peer.settimeout(2)
+            with peer.makefile("rb") as incoming:
+                self.assertEqual(incoming.read(9), bytes.fromhex("05000000fa09021200"))
+
+            vqe_pcm = struct.pack("<160h", *(100 + i for i in range(160)))
+            raw_pcm = struct.pack("<160h", *(200 + i for i in range(160)))
+            bnr_pcm = struct.pack("<160h", *(300 + i for i in range(160)))
+            syn_pcm = struct.pack("<160h", *(400 + i for i in range(160)))
+            tail = bytes.fromhex("38807d4000")
+            packet = field(158, b"".join([
+                field(1, field(2, b"raw_mic_0") + field(3, raw_pcm) + tail),
+                field(1, field(2, b"raw_sync_mic_main") + field(3, syn_pcm) + tail),
+                field(1, field(2, b"vqe") + field(3, vqe_pcm) + tail),
+                field(1, field(2, b"vqe_bnr") + field(3, bnr_pcm) + tail),
+            ]))
+            peer.sendall(struct.pack("<I", len(packet)) + packet)
+
+            self.assertEqual(r_vqe.recv(4096), vqe_pcm)
+            expected_raw = struct.pack("<160h", *((200 + i) * 4 for i in range(160)))
+            self.assertEqual(r_raw.recv(4096), expected_raw)
+            triplets = r_multi.recv(4096)
+            self.assertEqual(len(triplets), 960)
+            self.assertEqual(struct.unpack_from("<3h", triplets, 0), (100, 300, 400))
+            self.assertEqual(struct.unpack_from("<3h", triplets, 159 * 6), (259, 459, 559))
+            proc.terminate()
+            self.assertEqual(proc.wait(timeout=2), 0)
+
     @unittest.skipUnless(os.environ.get("JARVIS_TEST_CORE"), "set JARVIS_TEST_CORE for integration")
     def test_core(self):
         shutil.copy(ROOT / "models/wake.bin", self.data)

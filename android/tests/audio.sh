@@ -18,6 +18,9 @@ dd if=/dev/zero of="$tmp/pcm" bs=2 count=77 2>/dev/null
 run <"$tmp/pcm" >"$tmp/out"
 printf 'open 1 1 24000 1\nstop 77\ndrained\nclosed 77\n' >"$tmp/expected"
 diff -u "$tmp/expected" "$tmp/out"
+(AAUDIO_DEVICE_ID=2 run) <"$tmp/pcm" >"$tmp/out"
+printf 'open 1 1 24000 1 dev=2\nstop 77\ndrained\nclosed 77\n' >"$tmp/expected"
+diff -u "$tmp/expected" "$tmp/out"
 if (FAIL_WRITE=1 run) <"$tmp/pcm" >"$tmp/out" 2>"$tmp/error"; then exit 1; fi
 grep -qx 'closed 0' "$tmp/out"
 if grep -q '^stop' "$tmp/out"; then exit 1; fi

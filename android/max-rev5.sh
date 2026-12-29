@@ -41,9 +41,10 @@ run="$base/.max-run"
 mkdir "$run" || die 'Another session or leftover .max-run directory'
 core=''
 bridge=''
+biod=''
 cleanup() {
     trap - EXIT INT TERM HUP
-    for pid in "$bridge" "$core"; do
+    for pid in "$bridge" "$biod" "$core"; do
         [ -n "$pid" ] || continue
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
@@ -54,21 +55,43 @@ cleanup() {
 trap 'cleanup' EXIT
 trap 'exit 130' INT TERM HUP
 export TMPDIR="$base"
-mic_sock="@yj-rev5/mic.sock"
+if [ ! -e "$base/settings.json" ]; then
+    # On YNDX-00053, yio_audio:9850 outputs VQE ~20 dB quieter than Buildroot vqe_0,
+    # and software barge-in lacks a sample-locked reference on Android AAudio.
+    printf '%s\n' '{"vol_scale":2,"volume":35,"mic_gain_db":20,"wake_sensitivity":8,"voice_barge_in":false}' >"$base/settings.json"
+    chmod 600 "$base/settings.json"
+fi
+if [ -n "${JARVIS_MIC_SOCK:-}" ]; then
+    mic_sock="$JARVIS_MIC_SOCK"
+elif [ -r /proc/net/unix ]; then
+    mic_sock="@yj-rev5/mic.sock"
+else
+    mic_sock="$run/mic.sock"
+fi
+case "$mic_sock" in
+    */*) mic_dir="${mic_sock%/*}" ;;
+    *) mic_dir="." ;;
+esac
+raw_sock="$mic_dir/raw_mic.sock"
+multi_sock="$mic_dir/multi.sock"
 echo 'Local panel 127.0.0.1:8081. Ctrl+C stops this session.'
 ./jarvisd -data "$base" -listen 127.0.0.1:8081 -mic "$mic_sock" &
 core=$!
 if [ "$mode" = --voice ]; then
     echo 'Voice enabled for this session. The selected provider can receive speech after activation.'
     attempts=0
-    until grep -q '@yj-rev5/mic.sock' /proc/net/unix 2>/dev/null || [ -S "$run/mic.sock" ]; do
+    until { [ "${mic_sock#@}" != "$mic_sock" ] && grep -q "$mic_sock" /proc/net/unix 2>/dev/null; } || [ -S "$mic_sock" ]; do
         kill -0 "$core" 2>/dev/null || die 'Core failed to start'
         attempts=$((attempts+1))
         [ "$attempts" -le 15 ] || die 'Microphone socket did not appear'
         sleep 1
     done
-    ./vqe-bridge --sock "$mic_sock" --fallback-port 0 --first-frame-timeout 15 &
+    ./vqe-bridge --sock "$mic_sock" --raw-sock "$raw_sock" --raw-gain 4 --multi-sock "$multi_sock" --fallback-port 0 --first-frame-timeout 15 &
     bridge=$!
+    if [ -x ./jarvis-bio ] && [ ! -L ./jarvis-bio ] && [ -f ./speaker_bio.onnx ]; then
+        ./jarvis-bio --daemon &
+        biod=$!
+    fi
 fi
 while kill -0 "$core" 2>/dev/null; do
     if [ -n "$bridge" ]; then

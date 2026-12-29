@@ -119,6 +119,9 @@ pub struct Updater {
 
 impl Updater {
     fn can_apply(&self, image: &Image) -> bool {
+        if cfg!(target_os = "android") && !self.can_self_update() {
+            return false;
+        }
         plugins::newer(&image.version, crate::version())
             || (image.version == crate::version()
                 && !same_modules(&image.modules, &plugins::compiled_modules()))

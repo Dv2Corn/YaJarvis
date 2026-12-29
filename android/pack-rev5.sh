@@ -51,17 +51,22 @@ PY
 for file in aaudio-sink-arm64 vqe-bridge-arm64 mini1-pcm max-rev5.sh; do
     test -s "$src/$file" || { echo "Missing $file. Build android/ first." >&2; exit 1; }
 done
+for model in wake.bin oww.bin wake_oww.bin; do
+    test -s "$src/../models/$model" || { echo "Missing models/$model" >&2; exit 1; }
+done
 mkdir "$out"
 mkdir -m 700 "$out/preview"
 cp "$core" "$out/preview/jarvisd"
 cp "$src/aaudio-sink-arm64" "$out/preview/aaudio-sink"
 cp "$src/vqe-bridge-arm64" "$out/preview/vqe-bridge"
 cp "$src/mini1-pcm" "$src/max-rev5.sh" "$out/preview/"
+cp "$src/../models/wake.bin" "$src/../models/oww.bin" "$src/../models/wake_oww.bin" "$out/preview/"
 cp "$src/MAX-REV5.md" "$out/README.md"
 cp "$src/../LICENSE" "$src/../CREDITS.md" "$src/../THIRD_PARTY.md" "$out/"
 cp -R "$src/../LICENSES" "$out/"
 (
     cd "$out"
-    chmod 700 preview/*
+    chmod 600 preview/*.bin
+    chmod 700 preview/jarvisd preview/aaudio-sink preview/vqe-bridge preview/mini1-pcm preview/max-rev5.sh
     hash_file preview/* > SHA256SUMS
 )

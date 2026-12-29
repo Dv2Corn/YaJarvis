@@ -2,10 +2,15 @@
 //! шум в комнате для умной громкости колонки (таблица `smart_volume` из quasar.cfg Алисы)
 //! и детектор умершего микрофона (как штатный `brokenMicDetector`).
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 const STAT_PATH: &str = "/tmp/jarvisd/mics.txt";
+const MAX_MEM_BLOCKS: usize = 32;
+
+static MEM_BLOCKS: Mutex<(Option<Instant>, VecDeque<Block>)> =
+    Mutex::new((None, VecDeque::new()));
 /// dBFS → дБ звукового давления, калибровка Midi из quasar.cfg (`splCalibShift`).
 const SPL_CALIB_SHIFT: f64 = 121.8;
 /// Динамик молчит: опорный сигнал тише этого (иначе микрофон слышит саму колонку).
@@ -34,17 +39,48 @@ pub fn parse(text: &str) -> Vec<Block> {
         .collect()
 }
 
-/// Свежие блоки (файл обновлялся за последние 3 с), иначе пусто — старый jarvis-vqe или Алиса.
+/// Свежие блоки (файл обновлялся за последние 3 с, либо буфер опроса yio_audio за 90 с),
+/// иначе пусто — старый jarvis-vqe или Алиса.
 pub fn read_blocks() -> Vec<Block> {
     let fresh = std::fs::metadata(STAT_PATH)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| SystemTime::now().duration_since(t).ok())
         .is_some_and(|age| age < Duration::from_secs(3));
-    if !fresh {
-        return vec![];
+    if fresh {
+        return std::fs::read_to_string(STAT_PATH).map(|t| parse(&t)).unwrap_or_default();
     }
-    std::fs::read_to_string(STAT_PATH).map(|t| parse(&t)).unwrap_or_default()
+    let mem = MEM_BLOCKS.lock().unwrap();
+    if mem.0.is_some_and(|at| at.elapsed() < Duration::from_secs(90)) {
+        return mem.1.iter().cloned().collect();
+    }
+    vec![]
+}
+
+/// Добавить замер уровней капсул из локального аудиодемона (например, yio_audio:9850 на Android)
+/// и сразу пересчитать состояние микрофонов для панели.
+#[cfg(any(target_os = "android", test))]
+pub fn record_probed_blocks(new_blocks: &[Block]) {
+    if new_blocks.is_empty() {
+        return;
+    }
+    {
+        let mut mem = MEM_BLOCKS.lock().unwrap();
+        let expected_mics = new_blocks[0].mics.len();
+        if mem.1.front().is_some_and(|b| b.mics.len() != expected_mics) {
+            mem.1.clear();
+        }
+        for b in new_blocks {
+            if b.mics.len() == expected_mics {
+                if mem.1.len() >= MAX_MEM_BLOCKS {
+                    mem.1.pop_front();
+                }
+                mem.1.push_back(b.clone());
+            }
+        }
+        mem.0 = Some(Instant::now());
+    }
+    refresh_health_from_current();
 }
 
 /// Средняя мощность нескольких уровней в dB.
@@ -201,7 +237,7 @@ pub fn suspicious(levels: &[f64]) -> Vec<bool> {
         .collect()
 }
 
-fn check_health() {
+fn refresh_health_from_current() {
     let blocks = read_blocks();
     let quiet: Vec<&Block> = blocks.iter().filter(|b| measurable(b)).collect();
     let mut h = HEALTH.lock().unwrap();
@@ -211,6 +247,19 @@ fn check_health() {
         return;
     }
     if quiet.len() < 8 {
+        if h.0.levels.is_empty() && blocks.len() >= 4 {
+            let active: Vec<&Block> = blocks
+                .iter()
+                .filter(|b| b.mics.iter().all(|v| v.is_finite()) && b.mics.iter().any(|&v| v > -110.0))
+                .collect();
+            if active.len() >= 4 {
+                let n = active[0].mics.len();
+                let levels: Vec<f64> = (0..n)
+                    .map(|c| power_mean_db(&active.iter().filter_map(|b| b.mics.get(c).copied()).collect::<Vec<_>>()))
+                    .collect();
+                h.0.levels = levels.iter().map(|l| (l * 10.0).round() / 10.0).collect();
+            }
+        }
         h.0.ambient_spl = ambient_spl(&blocks, 0).or(h.0.ambient_spl);
         return;
     }
@@ -239,6 +288,14 @@ fn check_health() {
     health.levels = levels.iter().map(|l| (l * 10.0).round() / 10.0).collect();
     health.broken = broken;
     health.ambient_spl = ambient_spl(&blocks, 0).map(|s| (s * 10.0).round() / 10.0).or(health.ambient_spl);
+}
+
+fn check_health() {
+    #[cfg(target_os = "android")]
+    {
+        let _ = crate::vqe_ctl::refresh_android_mics();
+    }
+    refresh_health_from_current();
 }
 
 pub fn health() -> MicHealth {
