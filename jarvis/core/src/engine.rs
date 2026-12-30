@@ -3908,7 +3908,7 @@ impl Engine {
         }
         let name = self.ear.lock().unwrap().wake(by_word);
         if let Some(name) = name {
-            let whispered = name.whispering(false) == Some(true);
+            let whispered = self.store.whisper_reply() && name.whispering(false) == Some(true);
             log::info!("Джарвис: позвали {} ({})", if whispered { "шёпотом — отвечу так же" } else { "голосом" }, name.describe());
             let mut st = self.st.lock().unwrap();
             st.whispered = whispered;
@@ -5850,7 +5850,7 @@ impl Engine {
                             // Начинаем шептать только в ответ на новую реплику: шорох, пока работал
                             // инструмент, — не шёпот. В голос возвращаемся сразу.
                             let new = std::mem::replace(&mut asked, x.dialog().user_turns()) != asked;
-                            hushed = ear.level().is_some() && (hushed || new);
+                            hushed = s.whisper_reply && ear.level().is_some() && (hushed || new);
                             let loud = crate::faint::loudness(ear.level());
                             log::info!("Джарвис: отвечаю {} (вопрос: {}{})", if hushed { "шёпотом" } else { "голосом" }, ear.meter.describe(),
                                 if hushed { format!(", громче обычного шёпота на {:.0} дБ", 20.0 * loud.log10()) } else { String::new() });
