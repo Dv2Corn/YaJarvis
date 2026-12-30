@@ -58,7 +58,7 @@ export TMPDIR="$base"
 if [ ! -e "$base/settings.json" ]; then
     # On YNDX-00053, yio_audio:9850 outputs VQE ~20 dB quieter than Buildroot vqe_0,
     # and software barge-in lacks a sample-locked reference on Android AAudio.
-    printf '%s\n' '{"vol_scale":2,"volume":35,"mic_gain_db":20,"wake_sensitivity":8,"voice_barge_in":false}' >"$base/settings.json"
+    printf '%s\n' '{"vol_scale":2,"volume":35,"mic_gain_db":20,"mic_boost_db":15,"wake_sensitivity":8,"voice_barge_in":false,"alice_wake_channels":true,"wake_check":false,"whisper_reply":false}' >"$base/settings.json"
     chmod 600 "$base/settings.json"
 fi
 if [ -n "${JARVIS_MIC_SOCK:-}" ]; then
@@ -74,8 +74,15 @@ case "$mic_sock" in
 esac
 raw_sock="$mic_dir/raw_mic.sock"
 multi_sock="$mic_dir/multi.sock"
-echo 'Local panel 127.0.0.1:8081. Ctrl+C stops this session.'
-./jarvisd -data "$base" -listen 127.0.0.1:8081 -mic "$mic_sock" &
+listen=${JARVIS_LISTEN:-}
+if [ -z "$listen" ] && [ -f "$base/listen" ]; then
+    IFS= read -r listen <"$base/listen" || true
+fi
+case "$listen" in
+    ''|*[[:space:]]*) listen=127.0.0.1:8081 ;;
+esac
+echo "Panel $listen. Ctrl+C stops this session."
+./jarvisd -data "$base" -listen "$listen" -mic "$mic_sock" &
 core=$!
 if [ "$mode" = --voice ]; then
     echo 'Voice enabled for this session. The selected provider can receive speech after activation.'

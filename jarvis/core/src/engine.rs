@@ -2316,11 +2316,12 @@ impl Engine {
                     // Плеер открыт весь разговор и в паузах молчит, а до разговора открыт, только пока звучит отклик.
                     let own = mic_muted || muted_input || playing_voice && (holding || peak(&render_chunk) > 60.0);
                     let whispers = e.store.whisper_reply();
+                    let far_listen = whispers || e.store.alice_wake_channels();
                     let faint = {
                         let mut ear = e.ear.lock().unwrap();
                         // Посреди разговора настройку не меняем: ответ мог уже начаться шёпотом.
                         if live.is_none() && !holding {
-                            ear.turn(whispers);
+                            ear.turn(far_listen);
                         }
                         ear.hear(bare.as_deref().unwrap_or(&raw), own, music, holding, live.is_some())
                     };
@@ -2478,37 +2479,48 @@ impl Engine {
                         (hit, _) => hit,
                     };
                     // Шёпотом то же имя звучит для модели слова непривычно: у шёпота порог ниже.
+                    // В тихой комнате третий канал с АРУ (+24 дБ и срез гула <150 Гц) помогает услышать
+                    // и далёкий звонкий голос из соседней комнаты, задавленный основным шумодавом VQE.
                     let mut hit = hit;
-                    if !whispers {
+                    if !far_listen {
                         far = None;
                     }
-                    if whispers && ready && enabled && !mic_muted && !busy && live.is_none() && !e.music_playing() {
+                    if far_listen && ready && enabled && !mic_muted && !busy && live.is_none() && !e.music_playing() {
                         let now = Instant::now();
                         let second = bnr.and_then(|_| det_bnr.as_ref()).map_or(0.0, |d| d.default_prob());
                         // На Станции 2 и в резервном режиме второй канал — уже усиленный микрофон, третий не нужен.
                         let raw_alsa = raw_alsa.unwrap_or(false);
                         let prob = if raw_alsa { crate::whisper::Name::sure(det.default_prob(), second) } else { det.default_prob().max(second) };
                         let quiet = !raw_alsa && e.ear.lock().unwrap().quiet_room();
-                        let prob = match multi.as_deref().filter(|_| quiet) {
+                        let (prob, far_hit) = match multi.as_deref().filter(|_| quiet) {
                             Some(m) => {
                                 let (det, lift) = far.get_or_insert_with(|| (crate::wake::load_detector(&e.data, &e.store, training_enabled), Default::default()));
                                 if std::mem::take(&mut far_paused) {
                                     det.reset();
                                 }
-                                det.feed_secondary(&lift.feed(m.iter().map(|f| f[2])), None, true);
-                                crate::whisper::Name::sure(prob, det.default_prob())
+                                let fh = det.feed_secondary(&lift.feed(m.iter().map(|f| f[2])), tuning, true);
+                                (crate::whisper::Name::sure(prob, det.default_prob()), fh)
                             }
                             None => {
                                 far_paused = true;
-                                prob
+                                (prob, None)
                             }
                         };
-                        let whispered = || e.ear.lock().unwrap().whispered();
-                        if hit.is_none() && whispered_name.heard(now, prob) && whispered() {
-                            hit = det.default_hit(prob);
+                        if hit.is_none()
+                            && let Some(fh) = far_hit
+                            && e.ear.lock().unwrap().spoken()
+                        {
+                            log::info!("Джарвис: слово «{}» услышано издали в канале АРУ (уверенность {:.2})", fh.phrase, fh.prob);
+                            hit = Some(fh);
                         }
-                        if let Some(best) = whispered_name.missed(now, prob, hit.is_some()) && whispered() {
-                            log::info!("слово активации: похоже на имя шёпотом, уверенность {best:.2} ниже порога");
+                        if whispers {
+                            let whispered = || e.ear.lock().unwrap().whispered();
+                            if hit.is_none() && whispered_name.heard(now, prob) && whispered() {
+                                hit = det.default_hit(prob);
+                            }
+                            if let Some(best) = whispered_name.missed(now, prob, hit.is_some()) && whispered() {
+                                log::info!("слово активации: похоже на имя шёпотом, уверенность {best:.2} ниже порога");
+                            }
                         }
                     }
                     if hit.is_some() {

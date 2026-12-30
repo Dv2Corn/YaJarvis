@@ -141,6 +141,48 @@ class Loopback(unittest.TestCase):
             proc.terminate()
             self.assertEqual(proc.wait(timeout=2), 0)
 
+    def test_directional_beam_selection(self):
+        multi_sock = self.data / "multi_bf.sock"
+        exe = self.command[0]
+        cmd = [exe, "--sock", self.sock, "--multi-sock", multi_sock,
+               "--port", str(self.server.getsockname()[1]), "--fallback-port", "0",
+               "--first-frame-timeout", "1"]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as r_vqe, \
+             socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as r_multi:
+            for s, p in ((r_vqe, self.sock), (r_multi, multi_sock)):
+                s.bind(str(p))
+                s.settimeout(2)
+            proc = subprocess.Popen(cmd)
+            self.addCleanup(stop, proc)
+            peer, _ = self.server.accept()
+            self.addCleanup(peer.close)
+            peer.settimeout(2)
+            with peer.makefile("rb") as incoming:
+                self.assertEqual(incoming.read(9), bytes.fromhex("05000000fa09021200"))
+
+            vqe_pcm = struct.pack("<160h", *(10 for _ in range(160)))
+            syn_pcm = struct.pack("<160h", *(20 for _ in range(160)))
+            quiet_bf = struct.pack("<160h", *(3 for _ in range(160)))
+            loud_bf3 = struct.pack("<160h", *((500 if (i & 1) else -500) for i in range(160)))
+            tail = bytes.fromhex("38807d4000")
+            chans = [
+                field(1, field(2, b"vqe") + field(3, vqe_pcm) + tail),
+                field(1, field(2, b"raw_sync_mic_main") + field(3, syn_pcm) + tail),
+            ]
+            for b in range(6):
+                pcm = loud_bf3 if b == 3 else quiet_bf
+                chans.append(field(1, field(2, f"vqe_bf_{b}".encode()) + field(3, pcm) + tail))
+            packet = field(158, b"".join(chans))
+            peer.sendall(struct.pack("<I", len(packet)) + packet)
+
+            _ = r_vqe.recv(4096)
+            triplets = r_multi.recv(4096)
+            self.assertEqual(len(triplets), 960)
+            self.assertEqual(struct.unpack_from("<3h", triplets, 0), (10, -500, 20))
+            self.assertEqual(struct.unpack_from("<3h", triplets, 6), (10, 500, 20))
+            proc.terminate()
+            self.assertEqual(proc.wait(timeout=2), 0)
+
     @unittest.skipUnless(os.environ.get("JARVIS_TEST_CORE"), "set JARVIS_TEST_CORE for integration")
     def test_core(self):
         shutil.copy(ROOT / "models/wake.bin", self.data)

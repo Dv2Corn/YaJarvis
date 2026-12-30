@@ -178,8 +178,307 @@ fn extract_alice_event(envelope: &[u8]) -> Option<u64> {
     }
 }
 
+type TokenProvider = std::sync::Arc<dyn Fn() -> String + Send + Sync>;
+static TOKEN_PROVIDER: std::sync::OnceLock<TokenProvider> = std::sync::OnceLock::new();
+
+pub fn set_token_provider(provider: TokenProvider) {
+    let _ = TOKEN_PROVIDER.set(provider);
+}
+
+mod glagol {
+    use super::{PbVal, TOKEN_PROVIDER, decode_fields};
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use serde_json::{Value, json};
+    use std::{
+        io::{Read, Write},
+        net::{SocketAddr, TcpStream},
+        sync::{Arc, Mutex, OnceLock},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    #[derive(Debug)]
+    struct LoopbackVerifier;
+    impl rustls::client::danger::ServerCertVerifier for LoopbackVerifier {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    /// True on older Quasar builds (e.g. YNDX-00053 factory-5 20230713) where 127.0.0.1:9875
+    /// speaks legacy QuasarMessage (field 3 = AliceState) instead of Remoting (253=210),
+    /// while local `maind --glagold` listens on 127.0.0.1:1961.
+    pub fn needed() -> bool {
+        static NEEDED: OnceLock<bool> = OnceLock::new();
+        *NEEDED.get_or_init(|| {
+            let glagol_addr: SocketAddr = "127.0.0.1:1961".parse().unwrap();
+            if TcpStream::connect_timeout(&glagol_addr, Duration::from_millis(150)).is_err() {
+                return false;
+            }
+            let alice_addr: SocketAddr = "127.0.0.1:9875".parse().unwrap();
+            let Ok(mut s) = TcpStream::connect_timeout(&alice_addr, Duration::from_millis(150)) else {
+                return true;
+            };
+            let _ = s.set_read_timeout(Some(Duration::from_millis(120)));
+            let mut hdr = [0u8; 5];
+            s.read_exact(&mut hdr).is_ok() && hdr[4] == 0x1a
+        })
+    }
+
+    pub fn parse_stereo_pair_identity(frame: &[u8]) -> Option<(String, String)> {
+        let top = decode_fields(frame)?;
+        let Some(PbVal::Bytes(b198)) = top.get(&198) else { return None };
+        let m198 = decode_fields(b198)?;
+        let Some(PbVal::Bytes(b1)) = m198.get(&1) else { return None };
+        let inner = decode_fields(b1)?;
+        let Some(PbVal::Bytes(id_b)) = inner.get(&1) else { return None };
+        let Some(PbVal::Bytes(plat_b)) = inner.get(&2) else { return None };
+        let id = std::str::from_utf8(id_b).ok()?.trim();
+        let plat = std::str::from_utf8(plat_b).ok()?.trim();
+        if id.is_empty() || plat.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            || !plat.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        {
+            return None;
+        }
+        Some((id.to_string(), plat.to_string()))
+    }
+
+    fn local_identity() -> Result<(String, String), String> {
+        static ID: OnceLock<(String, String)> = OnceLock::new();
+        if let Some(pair) = ID.get() {
+            return Ok(pair.clone());
+        }
+        let addr: SocketAddr = "127.0.0.1:9921".parse().unwrap();
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(400))
+            .map_err(|e| format!("stereo_pair недоступен: {e}"))?;
+        let _ = s.set_read_timeout(Some(Duration::from_millis(400)));
+        let mut len_b = [0u8; 4];
+        s.read_exact(&mut len_b).map_err(|e| e.to_string())?;
+        let len = u32::from_le_bytes(len_b) as usize;
+        if len == 0 || len > 65536 {
+            return Err("неверный кадр stereo_pair".into());
+        }
+        let mut body = vec![0u8; len];
+        s.read_exact(&mut body).map_err(|e| e.to_string())?;
+        let pair = parse_stereo_pair_identity(&body).ok_or("не найден идентификатор колонки")?;
+        let _ = ID.set(pair.clone());
+        Ok(pair)
+    }
+
+    fn fetch_glagol_jwt(oauth: &str, force: bool) -> Result<String, String> {
+        static CACHE: Mutex<Option<(String, String, Instant)>> = Mutex::new(None);
+        if !force
+            && let Some((prev_oauth, jwt, at)) = CACHE.lock().unwrap().as_ref()
+            && prev_oauth == oauth
+            && at.elapsed() < Duration::from_secs(45 * 60)
+        {
+            return Ok(jwt.clone());
+        }
+        let (device_id, platform) = local_identity()?;
+        let url = format!("https://quasar.yandex.net/glagol/token?device_id={device_id}&platform={platform}");
+        let auth = format!("OAuth {}", oauth.trim());
+        let fut = async move {
+            let try_client = |client: reqwest::Client, u: String, a: String| async move {
+                let resp = client
+                    .get(&u)
+                    .header("Authorization", a)
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                    .map_err(|e| crate::net::short(&e))?;
+                let status = resp.status().as_u16();
+                let body: Value = resp.json().await.map_err(|e| crate::net::short(&e))?;
+                if status != 200 {
+                    return Err(format!("Glagol token HTTP {status}"));
+                }
+                body["token"]
+                    .as_str()
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| "Яндекс не выдал локальный токен Glagol".to_string())
+            };
+            match try_client(crate::net::direct().clone(), url.clone(), auth.clone()).await {
+                Ok(tok) => Ok(tok),
+                Err(first_err) => {
+                    // Routers running an OTA sinkhole/proxy on quasar.yandex.net's primary IP
+                    // may present an older firmware CA; fall back to Yandex's shared IoT L7
+                    // balancer IP while preserving full WebPKI TLS verification for quasar.yandex.net.
+                    use std::net::ToSocketAddrs;
+                    let iot_addr = ("api.iot.yandex.net", 443u16)
+                        .to_socket_addrs()
+                        .ok()
+                        .and_then(|mut it| it.find(|a| a.is_ipv4()).or_else(|| it.next()))
+                        .ok_or(first_err)?;
+                    let alt = reqwest::Client::builder()
+                        .user_agent(crate::net::user_agent())
+                        .resolve("quasar.yandex.net", iot_addr)
+                        .connect_timeout(Duration::from_secs(6))
+                        .timeout(Duration::from_secs(8))
+                        .build()
+                        .map_err(|e| e.to_string())?;
+                    try_client(alt, url, auth).await
+                }
+            }
+        };
+        let jwt = match tokio::runtime::Handle::try_current() {
+            Ok(h) => h.block_on(fut)?,
+            Err(_) => tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?
+                .block_on(fut)?,
+        };
+        *CACHE.lock().unwrap() = Some((oauth.to_string(), jwt.clone(), Instant::now()));
+        Ok(jwt)
+    }
+
+    fn ws_frame(payload: &[u8]) -> Vec<u8> {
+        let mut mask = [0u8; 4];
+        let _ = getrandom::fill(&mut mask);
+        let mut out = Vec::with_capacity(payload.len() + 14);
+        out.push(0x81);
+        if payload.len() < 126 {
+            out.push(0x80 | (payload.len() as u8));
+        } else if payload.len() < 65536 {
+            out.push(0x80 | 126);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            out.push(0x80 | 127);
+            out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        out.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            out.push(b ^ mask[i & 3]);
+        }
+        out
+    }
+
+    fn send_once(jwt: &str, text: &str) -> Result<(), String> {
+        static TLS_CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+        let cfg = TLS_CFG.get_or_init(|| {
+            Arc::new(
+                rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                    .with_safe_default_protocol_versions()
+                    .expect("tls versions")
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(LoopbackVerifier))
+                    .with_no_client_auth(),
+            )
+        });
+        let addr: SocketAddr = "127.0.0.1:1961".parse().unwrap();
+        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(1))
+            .map_err(|e| format!("Glagol недоступен: {e}"))?;
+        let _ = tcp.set_read_timeout(Some(Duration::from_millis(800)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+        let sn = ServerName::try_from("localhost").unwrap();
+        let conn = rustls::ClientConnection::new(cfg.clone(), sn).map_err(|e| e.to_string())?;
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+
+        let mut key_raw = [0u8; 16];
+        let _ = getrandom::fill(&mut key_raw);
+        let ws_key = B64.encode(key_raw);
+        let req = format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:1961\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        tls.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        tls.flush().map_err(|e| e.to_string())?;
+
+        let mut hdr = Vec::with_capacity(256);
+        let mut byte = [0u8; 1];
+        while !hdr.ends_with(b"\r\n\r\n") {
+            if hdr.len() >= 4096 || tls.read(&mut byte).map_err(|e| e.to_string())? == 0 {
+                return Err("Glagol отклонил WebSocket handshake".into());
+            }
+            hdr.push(byte[0]);
+        }
+        if !hdr.starts_with(b"HTTP/1.1 101") {
+            return Err("Glagol вернул не 101 Switching Protocols".into());
+        }
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let msg = json!({
+            "conversationToken": jwt,
+            "id": format!("jarvis-{now_ms}"),
+            "sentTime": now_ms,
+            "payload": {
+                "command": "sendText",
+                "text": text,
+            }
+        })
+        .to_string();
+        tls.write_all(&ws_frame(msg.as_bytes())).map_err(|e| e.to_string())?;
+        tls.flush().map_err(|e| e.to_string())?;
+
+        let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(350)));
+        let mut ack = [0u8; 512];
+        match tls.read(&mut ack) {
+            Ok(n) if n > 0 && (ack[0] & 0x0f) == 0x08 => Err("Glagol закрыл сессию (токен устарел)".into()),
+            Ok(n) if n > 0 => Ok(()),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Ok(()),
+            Ok(_) => Err("Glagol закрыл соединение".into()),
+            Err(e) => Err(format!("Glagol сбросил соединение: {e}")),
+        }
+    }
+
+    pub fn send_text(text: &str) -> Result<(), String> {
+        if crate::fastcmd::alice_schedule(text) == crate::fastcmd::AliceSchedule::Pending {
+            return Err(crate::fastcmd::ALICE_TIME_QUESTION.into());
+        }
+        let oauth = TOKEN_PROVIDER
+            .get()
+            .map(|f| f())
+            .unwrap_or_default();
+        let oauth = oauth.trim();
+        if oauth.is_empty() {
+            return Err("Подключите токен Яндекса в «Подключениях» для локального вызова Алисы".into());
+        }
+        let jwt = fetch_glagol_jwt(oauth, false)?;
+        match send_once(&jwt, text) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                let fresh = fetch_glagol_jwt(oauth, true)?;
+                send_once(&fresh, text)
+            }
+        }
+    }
+}
+
 /// Отправить Алисе текстовый запрос. silent=false — она ответит голосом, как обычно. Блокирует ~0,25 с.
 pub fn text(text: &str, silent: bool) -> Result<(), String> {
+    if glagol::needed() {
+        return glagol::send_text(text);
+    }
     let addr: SocketAddr = "127.0.0.1:9875".parse().unwrap();
     text_on(addr, text, silent)
 }
@@ -1096,5 +1395,21 @@ mod tests {
         let err = super::text_on(addr, "привет", false).unwrap_err();
         server.join().unwrap();
         assert!(err.contains("Алиса сбросила соединение"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn parse_stereo_pair_identity_extracts_device_and_platform() {
+        let mut inner = vec![];
+        pb_bytes(1, b"TESTDEVICE0001", &mut inner);
+        pb_bytes(2, b"yandexstation_2", &mut inner);
+        pb_int(3, 1, &mut inner);
+        let mut m198 = vec![];
+        pb_bytes(1, &inner, &mut m198);
+        let mut top = vec![];
+        pb_bytes(198, &m198, &mut top);
+        assert_eq!(
+            super::glagol::parse_stereo_pair_identity(&top),
+            Some(("TESTDEVICE0001".into(), "yandexstation_2".into()))
+        );
     }
 }

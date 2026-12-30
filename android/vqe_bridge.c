@@ -73,6 +73,8 @@ static int name_eq(const uint8_t *name, size_t nlen, const char *lit) {
     return name && nlen == l && memcmp(name, lit, l) == 0;
 }
 
+#define NUM_BF_BEAMS 6
+
 typedef struct {
     const uint8_t *vqe;
     size_t vqe_len;
@@ -82,7 +84,76 @@ typedef struct {
     size_t bnr_len;
     const uint8_t *sync_raw;
     size_t sync_len;
+    const uint8_t *bf[NUM_BF_BEAMS];
+    size_t bf_len[NUM_BF_BEAMS];
 } yio_channels_t;
+
+typedef struct {
+    int active;
+    float env[NUM_BF_BEAMS];
+    uint8_t blend[8192];
+} beam_tracker_t;
+
+static float speech_band_energy(const uint8_t *pcm, size_t byte_len) {
+    size_t n = byte_len / 2;
+    if (n < 2) return 0.0f;
+    int64_t acc = 0;
+    int16_t prev = (int16_t)((uint16_t)pcm[0] | ((uint16_t)pcm[1] << 8));
+    for (size_t i = 1; i < n; i++) {
+        int16_t cur = (int16_t)((uint16_t)pcm[i * 2] | ((uint16_t)pcm[i * 2 + 1] << 8));
+        int32_t d = (int32_t)cur - (int32_t)prev;
+        acc += (d < 0) ? -d : d;
+        prev = cur;
+    }
+    return (float)acc / (float)(n - 1);
+}
+
+static const uint8_t *select_directional_beam(beam_tracker_t *tr, const yio_channels_t *chs, size_t target_len) {
+    int avail_mask = 0;
+    int first_avail = -1;
+    int best = -1;
+    float best_env = -1.0f;
+
+    for (int b = 0; b < NUM_BF_BEAMS; b++) {
+        if (chs->bf[b] && chs->bf_len[b] == target_len) {
+            avail_mask |= (1 << b);
+            if (first_avail < 0) first_avail = b;
+            float e = speech_band_energy(chs->bf[b], target_len);
+            tr->env[b] = (tr->active < 0) ? e : (0.65f * tr->env[b] + 0.35f * e);
+            if (tr->env[b] > best_env) {
+                best_env = tr->env[b];
+                best = b;
+            }
+        }
+    }
+    if (first_avail < 0) return NULL;
+
+    int prev = tr->active;
+    if (prev < 0 || !(avail_mask & (1 << prev))) {
+        tr->active = (best >= 0) ? best : first_avail;
+        return chs->bf[tr->active];
+    }
+    if (best >= 0 && best != prev && best_env > tr->env[prev] * 1.30f + 1.5f) {
+        tr->active = best;
+        if (target_len <= sizeof(tr->blend)) {
+            const uint8_t *src_old = chs->bf[prev];
+            const uint8_t *src_new = chs->bf[best];
+            size_t samples = target_len / 2;
+            size_t fade = (samples < 16) ? samples : 16;
+            memcpy(tr->blend, src_new, target_len);
+            for (size_t i = 0; i < fade; i++) {
+                int16_t s0 = (int16_t)((uint16_t)src_old[i * 2] | ((uint16_t)src_old[i * 2 + 1] << 8));
+                int16_t s1 = (int16_t)((uint16_t)src_new[i * 2] | ((uint16_t)src_new[i * 2 + 1] << 8));
+                int32_t mixed = ((int32_t)s0 * (int32_t)(fade - i) + (int32_t)s1 * (int32_t)i) / (int32_t)fade;
+                uint16_t u = (uint16_t)(int16_t)mixed;
+                tr->blend[i * 2] = (uint8_t)(u & 0xff);
+                tr->blend[i * 2 + 1] = (uint8_t)(u >> 8);
+            }
+            return tr->blend;
+        }
+    }
+    return chs->bf[tr->active];
+}
 
 static void parse_io_audio_channels_all(const uint8_t *buf, size_t len, yio_channels_t *out) {
     memset(out, 0, sizeof(*out));
@@ -138,6 +209,11 @@ static void parse_io_audio_channels_all(const uint8_t *buf, size_t len, yio_chan
                 } else if (name_eq(ch_name, ch_nlen, "raw_sync_mic_main") || (!ch_nlen && ch_type == 2)) {
                     out->sync_raw = ch_data;
                     out->sync_len = ch_dlen;
+                } else if (ch_nlen == 8 && memcmp(ch_name, "vqe_bf_", 7) == 0 &&
+                           ch_name[7] >= '0' && ch_name[7] < '0' + NUM_BF_BEAMS) {
+                    int b = ch_name[7] - '0';
+                    out->bf[b] = ch_data;
+                    out->bf_len[b] = ch_dlen;
                 }
             }
             pos += (size_t)clen;
@@ -532,6 +608,9 @@ int main(int argc, char **argv) {
         size_t raw_carry_len = 0;
         uint8_t multi_carry[MULTI_CHUNK_BYTES];
         size_t multi_carry_samples = 0;
+        beam_tracker_t beam_tr;
+        memset(&beam_tr, 0, sizeof(beam_tr));
+        beam_tr.active = -1;
         int raw_logged = 1; /* suppress duplicate log for secondary socket */
 
         while (!atomic_load(&g_stop)) {
@@ -566,7 +645,9 @@ int main(int argc, char **argv) {
                                                   raw_gain, raw_carry, &raw_carry_len, &raw_logged);
                         }
                         if (has_multi && chs.vqe && chs.vqe_len >= 2) {
-                            const uint8_t *bnr = (chs.bnr && chs.bnr_len == chs.vqe_len) ? chs.bnr : chs.vqe;
+                            const uint8_t *bf = select_directional_beam(&beam_tr, &chs, chs.vqe_len);
+                            const uint8_t *bnr = bf ? bf :
+                                                 ((chs.bnr && chs.bnr_len == chs.vqe_len) ? chs.bnr : chs.vqe);
                             const uint8_t *syn = (chs.sync_raw && chs.sync_len == chs.vqe_len) ? chs.sync_raw :
                                                  ((chs.raw && chs.raw_len == chs.vqe_len) ? chs.raw : chs.vqe);
                             dgram_send_multi(ufd, &multi_dst, multi_dst_len, chs.vqe, bnr, syn, chs.vqe_len,

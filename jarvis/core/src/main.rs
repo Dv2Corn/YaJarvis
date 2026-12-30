@@ -418,6 +418,10 @@ fn main() {
         }
     };
     jlog::set_timezone(&store.with(|s| s.timezone.clone()));
+    {
+        let st = store.clone();
+        alice::set_token_provider(std::sync::Arc::new(move || st.with(|s| s.yandex_token.clone())));
+    }
     logkeep::start(&f.data);
     log::info!("--- запуск {} ---", version());
     let rt = tokio::runtime::Builder::new_multi_thread()
